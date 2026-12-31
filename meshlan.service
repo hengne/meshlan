@@ -1,0 +1,12 @@
+[Unit]
+Description=meshlan virtual LAN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/meshlan/meshlan.py up
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

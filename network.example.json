@@ -1,0 +1,67 @@
+{
+  "subnet": "10.213.77.0/24",
+  "port": 47800,
+  "exclude": [
+    "100.64.0.0/10",
+    "fd7a:115c:a1e0::/48",
+    "192.168.193.0/24",
+    "192.168.194.0/24",
+    "fd48:d602:3c46::/48"
+  ],
+  "members": {
+    "node1": {
+      "ip": "10.213.77.5",
+      "pubkey": "<output of: meshlan.py init node1>",
+      "hints": [
+        "192.0.2.1"
+      ],
+      "relay": true
+    },
+    "node2": {
+      "ip": "10.213.77.6",
+      "pubkey": "<output of: meshlan.py init node2>",
+      "hints": [
+        "192.0.2.2"
+      ],
+      "relay": true
+    },
+    "node3": {
+      "ip": "10.213.77.1",
+      "pubkey": "<output of: meshlan.py init node3>",
+      "hints": [
+        "192.0.2.3"
+      ]
+    },
+    "node4": {
+      "ip": "10.213.77.2",
+      "pubkey": "<output of: meshlan.py init node4>",
+      "hints": [
+        "192.0.2.4"
+      ],
+      "agent": false
+    },
+    "node5": {
+      "ip": "10.213.77.3",
+      "pubkey": "<output of: meshlan.py init node5>",
+      "hints": [
+        "192.0.2.5"
+      ]
+    },
+    "node6": {
+      "ip": "10.213.77.10",
+      "pubkey": "<output of: meshlan.py init node6>",
+      "hints": []
+    },
+    "node7": {
+      "ip": "10.213.77.11",
+      "pubkey": "<output of: meshlan.py init node7>",
+      "hints": []
+    },
+    "node8": {
+      "ip": "10.213.77.20",
+      "pubkey": "<output of: meshlan.py init node8>",
+      "hints": [],
+      "agent": false
+    }
+  }
+}
