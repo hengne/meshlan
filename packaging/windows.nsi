@@ -33,6 +33,9 @@ Section
 SectionEnd
 
 Section Uninstall
+  ; the connection is a Windows service of its own: remove it and its key too
+  nsExec::Exec '"$INSTDIR\meshlan.exe" disconnect'
+  Pop $0
   SetShellVarContext all
   Delete "$SMPROGRAMS\meshlan.lnk"
   Delete "$INSTDIR\meshlan.exe"

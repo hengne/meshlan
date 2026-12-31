@@ -56,7 +56,7 @@ case $S in
    move laptop 1 2 1; sleep 15; ok laptop srv1 && say "NOTE unexpectedly connected" || say "INFO new network and no reachable member: no connection, as predicted"
    move laptop 2 1 1; expect 40 "laptop>srv1 laptop>srv2 srv2>laptop" "back on a known network: reconnects without any reachable member";;
  relay) ns net nft add element ip f block '{ 20.3.0.10 . 20.1.6.6, 20.1.6.6 . 20.3.0.10 }'
-   expect 50 "$FIX $LAP" "laptop-srv2 path blocked: connected through a relay"; route 5 laptop srv2 "relayed by" "status shows the relay"
+   expect 50 "$FIX $LAP" "laptop-srv2 path blocked: connected through a relay"; route 15 laptop srv2 "relayed by" "status shows the relay"
    ns net nft flush set ip f block; route 40 laptop srv2 direct "path unblocked: direct again"; expect 10 "$LAP" "still connected";;
 esac
 say "done in $((SECONDS-T0))s"; grep -l Traceback /mnt/*/log && { say "FAIL traceback"; grep -h -A15 Traceback /mnt/*/log | head -40; }

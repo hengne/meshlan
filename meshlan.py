@@ -10,7 +10,7 @@ UDP ports:  port    WireGuard
             port+1  path probes between agents (HMAC, key exchanged inside the tunnel)
             port+2  gossip, bound to the virtual IP only
 """
-import argparse, base64, contextlib, functools, hashlib, hmac, ipaddress, json, os, platform
+import argparse, base64, contextlib, fnmatch, functools, hashlib, hmac, ipaddress, json, os, platform
 import re, select, shlex, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 HEARTBEAT = 3      # s between gossip messages
@@ -18,10 +18,12 @@ PROBE = 2          # s between path probes
 PATH_DEAD = 7      # s without probe reply: path is dead
 SLOT = 3           # s spent on one candidate address while a peer is down
 DOWN = 12          # s of silence: agent peer is down
+RELAY_DEAD = 10    # s without anything through a relay: use another one
 DOWN_PLAIN = 60    # same for plain WireGuard peers (phone), which only send keepalives
 KEEP_EPS = 4       # remembered addresses per member
 INVITE_TTL = 600   # s an invitation is valid
 MAC = sys.platform == 'darwin'
+NOT_MEMBER = 78    # exit status
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
 WGKEY = re.compile(r'[A-Za-z0-9+/]{43}=')
 SSHKEY = re.compile(r'ssh-ed25519 [A-Za-z0-9+/]{68}')
@@ -53,6 +55,23 @@ def find_wg():
 
 def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def forward_blocked(dev):
+    """True if firewalld on this machine is known to reject traffic from member to member.
+    Only reads. Other firewalls are noticed by the members, when nothing comes through."""
+    def chain(name):
+        try:
+            return run('nft', 'list', 'chain', 'inet', 'firewalld', name, check=False)
+        except OSError:
+            return ''
+    for line in chain('filter_FORWARD_ZONES').splitlines():
+        m = re.fullmatch(r'\s*(?:iifname "([^"]+)" )?(?:goto|jump) filter_FWD_(\S+)', line)
+        if m and (not m[1] or fnmatch.fnmatchcase(dev, m[1])):
+            rules = [x.strip() for x in chain(f'filter_FWD_{m[2]}').splitlines()]
+            return 'accept' not in rules and not re.search(
+                r'oifname (\{[^}]*)?"' + re.escape(dev) + r'"[^\n]* accept', chain(f'filter_FWD_{m[2]}_allow'))
+    return False
 
 
 def fmt(ep):
@@ -447,7 +466,7 @@ class Peer:
     def __init__(self, name, m):
         self.name, self.ip, self.pub = name, m['ip'], m['pubkey']
         self.hints, self.agent = m.get('hints', []), m.get('agent', True)
-        self.via = m.get('via')   # phone or Windows: the member it is connected to
+        self.passive = False      # phone or Windows: connects to a member of its choice, never called by us
         self.resolved = []
         self.ep = None            # endpoint WireGuard uses now
         self.rx = 0; self.handshake = 0
@@ -458,6 +477,8 @@ class Peer:
         self.last_use = 0
         self.slot = None; self.hold = 0
         self.up = False; self.relay = None
+        self.relay_t = self.relay_rx = 0      # relay chosen at / last time something came through it
+        self.bad = {}             # relay -> time it failed between this peer and us
         self.sent_roster = self.t_knock = 0
 
 
@@ -486,7 +507,8 @@ class Agent:
             pass
         self.locals, self.changed = [], 0
         self.sources, self.ifs, self.t_ifs = None, [], 0
-        self.t_resolve = 0
+        self.t_resolve = self.t_fwd = 0
+        self.fwd = False          # can we pass on traffic between members?
 
     def make_cfg(self):
         if not self.roster:        # static mode: network.json written by hand
@@ -502,7 +524,8 @@ class Agent:
             members[self.boot['name']] = {'ip': self.boot['ip'], 'pubkey': self.pub}
         me = next((n for n, m in members.items() if m['pubkey'] == self.pub), None)
         if not me:
-            sys.exit('this machine is not (or no longer) a member of the network')
+            log('this machine is not (or no longer) a member of the network')
+            sys.exit(0 if MAC else NOT_MEMBER)      # tells systemd / launchd not to try again
         return {'exclude': list(OVERLAYS), **self.local, 'subnet': net['subnet'], 'port': net['port'],
                 'members': members}, me
 
@@ -522,12 +545,11 @@ class Agent:
             self.state.setdefault(n, {'eps': {}, 'info': {'t': 0}})
         for n, p in list(self.peers.items()):
             x = members.get(n)
-            if not x or n == self.me or (x.get('pubkey'), x['ip'], x.get('via')) != (p.pub, p.ip, p.via):
+            if not x or n == self.me or (x.get('pubkey'), x['ip'], x.get('agent', True)) != (p.pub, p.ip, p.agent):
                 del self.peers[n]
                 self.state[n] = {'eps': {}, 'info': {'t': 0}}
                 if self.created:
-                    if not self.remote_device(p):
-                        run(self.wg, 'set', self.dev, 'peer', p.pub, 'remove', check=False)
+                    run(self.wg, 'set', self.dev, 'peer', p.pub, 'remove', check=False)
                     log(f'{n}: removed')
         self.state = {n: x for n, x in self.state.items() if n in members}
         for n, x in members.items():
@@ -537,6 +559,7 @@ class Agent:
                 self.peers[n].hints = x.get('hints', [])
                 continue
             p = self.peers[n] = Peer(n, x)
+            p.passive = bool(self.roster) and not p.agent
             seed = read_json(f'{self.dir}/seed.json', {}).get(p.pub)
             if seed:
                 self.state[n]['info'] = {'t': 1, 'local': seed}
@@ -552,9 +575,38 @@ class Agent:
         if self.created:
             self.set_forwarding()
 
+    def guard(self, on):
+        """Whatever the firewall says: packets that come out of the mesh may only go back into it,
+        never on to another network of this machine. No NAT anywhere."""
+        t = str(self.port)            # number of the routing table
+        rule = ['iif', self.dev, 'lookup', t]
+        while not subprocess.run(['ip', 'rule', 'del', *rule], capture_output=True).returncode:
+            pass
+        run('ip', 'route', 'flush', 'table', t, check=False)
+        if on:
+            run('ip', 'route', 'add', 'unreachable', 'default', 'table', t)
+            run('ip', 'route', 'add', str(self.net), 'dev', self.dev, 'table', t)
+            run('ip', 'rule', 'add', *rule, 'pref', '100')
+
     def set_forwarding(self):
+        """Every Linux member can relay between two others."""
+        self.fwd = False
         if self.cfg['members'][self.me].get('relay') and not MAC:
-            run('sysctl', '-qw', f'net.ipv4.conf.{self.dev}.forwarding=1')
+            try:
+                self.guard(True)
+                run('sysctl', '-qw', f'net.ipv4.conf.{self.dev}.forwarding=1')
+                self.fwd = not forward_blocked(self.dev)
+            except RuntimeError as e:
+                log('cannot relay:', e)
+                run('sysctl', '-qw', f'net.ipv4.conf.{self.dev}.forwarding=0', check=False)
+        self.t_fwd = time.time() + 60
+
+    def check_forwarding(self, now):
+        if now > self.t_fwd and self.cfg['members'][self.me].get('relay') and not MAC:
+            self.t_fwd, ok = now + 60, not forward_blocked(self.dev)
+            if ok != self.fwd:
+                log('firewall: relaying is ' + ('possible' if ok else 'blocked'))
+                self.fwd = ok
 
     def update_roster(self, data):
         with edit_roster(self.dir, self.roster.netid) as r:
@@ -719,11 +771,8 @@ class Agent:
             try: os.unlink(f'/var/run/wireguard/{self.dev}.sock')
             except OSError: pass
         else:
+            self.guard(False)
             run('ip', 'link', 'del', self.dev, check=False)
-
-    def remote_device(self, p):
-        """A phone or Windows machine connected to another member: reached through that one."""
-        return p.via and p.via != self.me
 
     def allowed(self, p):
         """Virtual addresses whose traffic goes to and may come from this peer"""
@@ -731,9 +780,8 @@ class Agent:
                         + [x.ip + '/32' for x in self.peers.values() if x.relay == p.name])
 
     def wg_add(self, p, ep=None):
-        if not self.remote_device(p):
-            run(self.wg, 'set', self.dev, 'peer', p.pub, 'persistent-keepalive', '15',
-                'allowed-ips', self.allowed(p), *(['endpoint', fmt(ep)] if ep else []))
+        run(self.wg, 'set', self.dev, 'peer', p.pub, 'persistent-keepalive', '0' if p.passive else '15',
+            'allowed-ips', self.allowed(p), *(['endpoint', fmt(ep)] if ep else []))
 
     def set_ep(self, p, ep, why):
         if p.ep == ep and p.up:
@@ -799,7 +847,9 @@ class Agent:
         self.state[self.me]['info'] = {
             't': now, 'local': loc, 'os': platform.system(), 'load': round(os.getloadavg()[0], 2),
             'up': [p.name for p in self.peers.values() if p.up],
-            'inbound': {n: ip for n, (t, ip) in self.inbound.items() if now - t < 1500}}
+            'inbound': {n: ip for n, (t, ip) in self.inbound.items() if now - t < 1500},
+            'fwd': self.fwd, 'bad': {p.name: p.bad for p in self.peers.values() if p.bad},
+            'dev': {p.name: p.last_rx for p in self.peers.values() if p.passive and now - p.last_rx < DOWN_PLAIN}}
 
     def resolve(self):
         for p in self.peers.values():
@@ -848,27 +898,44 @@ class Agent:
         if p.ep != (best, self.port):
             self.set_ep(p, (best, self.port), 'best path')
 
-    def pick_relay(self, p):
-        """Both ends know the same facts, so both pick the same relay."""
-        if self.remote_device(p):
-            return p.via if p.via in self.peers else None
-        if p.up or not p.agent:
+    def info(self, p):
+        return self.state[p.name]['info']
+
+    def holders(self, p, now):
+        """Other members a phone is connected to -> when they last heard it"""
+        return {r.name: self.info(r)['dev'][p.name] for r in self.peers.values() if r.agent and (r.up or r.relay)
+                and now - self.info(r)['t'] < DOWN and p.name in self.info(r).get('dev', {})}
+
+    def pick_relay(self, p, now):
+        """No relay is configured: any member that both ends reach will do. Both ends know the
+        same facts, so both pick the same one."""
+        if p.up:
             return None
+        if p.passive:
+            h = self.holders(p, now)
+            r = self.peers[max(h, key=h.get)] if h else None
+            return r and (r.name if r.up else r.relay)
+        if not p.agent:
+            return None
+        theirs = self.info(p).get('bad', {}).get(self.me, {})
         ok = [r for r in self.peers.values() if r.up and self.cfg['members'][r.name].get('relay')
-              and p.name in self.state[r.name]['info'].get('up', [])
-              and time.time() - self.state[r.name]['info']['t'] < DOWN]
-        return min(ok, key=lambda r: ipaddress.ip_address(r.ip)).name if ok else None
+              and self.info(r).get('fwd') and p.name in self.info(r).get('up', []) and now - self.info(r)['t'] < DOWN]
+        # never failed first, then the one whose failure is longest ago
+        return min(ok, key=lambda r: (max(p.bad.get(r.name, 0), theirs.get(r.name, 0)),
+                                      ipaddress.ip_address(r.ip))).name if ok else None
 
     def maintain(self, p, now):
-        if self.remote_device(p):
-            return self.route(p)
         limit = DOWN if p.agent else DOWN_PLAIN
         moved = self.changed > p.last_rx and now - self.changed > 4
         up = now - p.last_rx < limit and not moved
+        if p.passive and up:      # a phone sends something every 25 s: has it gone to another member?
+            up = max(self.holders(p, now).values(), default=0) < p.last_rx + 30
         if up != p.up:
             p.up, p.t_knock = up, now + 2
             self.t_save = 0       # tell the command line right away
             log(f'{p.name}: ' + (f'UP via {fmt(p.ep)}' if up else 'down'))
+        if p.passive:
+            return self.route(p, now)
         # somebody else heard this peer more recently than we did, at another address: go there
         eps = self.state[p.name]['eps']
         if eps:
@@ -882,15 +949,19 @@ class Agent:
             if c and slot != p.slot:
                 p.slot = slot
                 self.set_ep(p, c[slot % len(c)], 'try')
-        self.route(p)
+        self.route(p, now)
 
-    def route(self, p):
-        relay = self.pick_relay(p)
+    def route(self, p, now):
+        relay = self.pick_relay(p, now)
         if relay != p.relay:
             log(f'{p.name}: ' + (f'relayed by {relay}' if relay else 'relay off'))
-            p.relay = relay
+            p.relay, p.relay_t, p.relay_rx, self.t_save = relay, now, 0, 0
             for r in self.peers.values():
                 self.wg_add(r)
+        elif relay and p.agent and now - max(p.relay_t, p.relay_rx) > RELAY_DEAD:
+            log(f'{p.name}: nothing comes through {relay}')
+            p.bad[relay] = p.relay_t = now
+            self.t_gossip = 0         # the other end has to know, to pick the same next one
 
     # ---- messages --------------------------------------------------------
     def gossip(self):
@@ -901,7 +972,9 @@ class Agent:
         for p in self.peers.values():
             if p.agent and not p.relay:
                 self.send(self.gs, msg, (p.ip, self.port + 2))
-            elif not p.agent and not p.relay:     # any packet makes WireGuard talk to a silent phone
+            elif p.agent:             # does it come through the relay?
+                self.send(self.gs, b'via', (p.ip, self.port + 2))
+            elif not p.passive:       # any packet makes WireGuard talk to a silent phone
                 self.send(self.gs, b'', (p.ip, self.port + 2))
 
     @staticmethod
@@ -914,7 +987,12 @@ class Agent:
     def on_gossip(self):
         data, src = self.gs.recvfrom(65535)
         p = self.by_ip.get(src[0])   # WireGuard guarantees the source address
-        if not p or p.relay or not data:
+        if not p or not data:
+            return
+        if p.relay:
+            p.relay_rx = time.time()
+            p.bad.pop(p.relay, None)
+        if p.relay or data == b'via':
             return
         msg = json.loads(data)
         if self.roster and 'roster' in msg:
@@ -1015,6 +1093,7 @@ class Agent:
                     self.t_resolve = now
                     self.resolve()
                 before = self.changed
+                self.check_forwarding(now)
                 self.read_wg(now)
                 self.update_self(now)
                 for p in self.peers.values():
@@ -1032,8 +1111,8 @@ class Agent:
                     self.t_save = now + 5
                     self.save('state.json', self.state)
                     self.save('status.json', {'me': self.me, 'ip': self.ip, 't': now, 'local': self.locals, 'mapped': self.mapped,
-                                              'inbound': self.state[self.me]['info']['inbound'], 'peers': {
-                        p.name: {'ip': p.ip, 'up': p.up, 'relay': p.relay, 'ep': fmt(p.ep) if p.ep else None,
+                                              'info': self.state[self.me]['info'], 'peers': {
+                        p.name: {'ip': p.ip, 'up': p.up, 'relay': p.relay, 'through': p.passive or now - p.relay_rx < RELAY_DEAD, 'ep': fmt(p.ep) if p.ep else None,
                                  'seen': p.last_rx, 'info': self.state[p.name]['info'],
                                  'paths': {i: round(x['rtt'], 2) for i, x in p.paths.items()
                                            if now - x['t'] < PATH_DEAD}} for p in self.peers.values()}})
@@ -1094,27 +1173,108 @@ def agent_running(d):
     return not f
 
 
+CONFIG = '/etc/meshlan'
+APP = '/opt/meshlan'
+LABEL = 'io.github.hengne.meshlan'
+UNIT = f'/Library/LaunchDaemons/{LABEL}.plist' if MAC else '/etc/systemd/system/meshlan.service'
+SYSTEMD = """\
+[Unit]
+Description=meshlan virtual LAN
+After=network.target
+StartLimitIntervalSec=0
+# nothing to do before this machine has founded or joined a network
+ConditionPathExists=|/etc/meshlan/roster.json
+ConditionPathExists=|/etc/meshlan/boot.json
+ConditionPathExists=|/etc/meshlan/network.json
+
+[Service]
+ExecStart={cmd} up
+Restart=always
+RestartSec=3
+# removed from the network
+RestartPreventExitStatus={not_member}
+
+[Install]
+WantedBy=multi-user.target
+"""
+LAUNCHD = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array>{args}<string>up</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>StandardOutPath</key><string>/var/log/meshlan.log</string>
+<key>StandardErrorPath</key><string>/var/log/meshlan.log</string>
+</dict></plist>
+"""
+
+
+def configured(d):
+    return any(os.path.exists(f'{d}/{f}') for f in ('roster.json', 'boot.json', 'network.json'))
+
+
+def has_service(d):
+    """Is the agent for this folder run by systemd / launchd?"""
+    return d == CONFIG and os.path.exists(UNIT)
+
+
+def service(action):
+    """start | stop (until the next boot) | enable (at every boot; starts it if configured) | remove"""
+    job = f'system/{LABEL}'
+    todo = {'start': [['launchctl', 'bootstrap', 'system', UNIT], ['launchctl', 'kickstart', job]],
+            'stop': [['launchctl', 'kill', 'SIGTERM', job]],
+            'enable': [['launchctl', 'bootout', job], ['launchctl', 'enable', job], ['launchctl', 'bootstrap', 'system', UNIT]],
+            'remove': [['launchctl', 'bootout', job]]} if MAC else {
+            'start': [['systemctl', 'start', 'meshlan']], 'stop': [['systemctl', 'stop', 'meshlan']],
+            'enable': [['systemctl', 'daemon-reload'], ['systemctl', 'enable', 'meshlan']],
+            'remove': [['systemctl', 'disable', '--now', 'meshlan']]}
+    for cmd in todo[action]:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    if action == 'remove':
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(UNIT)
+        if not MAC:
+            run('systemctl', 'daemon-reload', check=False)
+    elif r.returncode and not (MAC and action == 'stop'):
+        sys.exit(f"{' '.join(r.args)}: {r.stderr.strip()}")
+
+
+def service_text(cmd):
+    if MAC:
+        return LAUNCHD.format(label=LABEL, args=''.join(f'<string>{x}</string>' for x in cmd))
+    return SYSTEMD.format(cmd=' '.join(cmd), not_member=NOT_MEMBER)
+
+
 def start_agent(d):
     if agent_running(d):
         return
     if os.geteuid():
         sys.exit('启动需要管理员权限，请运行：sudo ' + shlex.join([*self_cmd(), '--dir', d, 'up', '--background']))
-    t0 = time.time()
-    with open(f'{d}/log', 'a') as out:
-        p = subprocess.Popen([*self_cmd(), '--dir', d, 'up'], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                             start_new_session=True, env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+    t0, p, logs = time.time(), None, f'{d}/log'
+    if has_service(d):
+        service('start')
+        logs = '/var/log/meshlan.log' if MAC else 'journalctl -u meshlan'
+    else:
+        with open(logs, 'a') as out:
+            p = subprocess.Popen([*self_cmd(), '--dir', d, 'up'], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                 start_new_session=True, env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
     while time.time() - t0 < 20:
-        if p.poll() is not None:
-            sys.exit(f'启动失败，日志 {d}/log 的最后几行：\n' + '\n'.join(read_text(f'{d}/log').splitlines()[-5:]))
+        if p and p.poll() is not None:
+            sys.exit(f'启动失败，日志 {logs} 的最后几行：\n' + '\n'.join(read_text(logs).splitlines()[-5:]))
         if (read_json(f'{d}/status.json') or {}).get('t', 0) > t0:
             return
         time.sleep(.2)
-    sys.exit(f'程序没有按时启动，请看日志 {d}/log')
+    sys.exit(f'程序没有按时启动，请看日志：{logs}')
 
 
 def cmd_up(a):
-    """Run the agent (needs root)."""
-    if a.background:
+    """Start the system service; without one, run the agent in this terminal (needs root)."""
+    if not configured(a.dir):
+        print('这台机器还没有加入网络。', flush=True)
+        return
+    if a.background or has_service(a.dir) and sys.stdin and sys.stdin.isatty():
         return start_agent(a.dir)
     lock = agent_lock(a.dir)
     if not lock:
@@ -1131,7 +1291,9 @@ def cmd_up(a):
 
 
 def cmd_down(a):
-    """Stop the agent on this machine."""
+    """Stop the agent on this machine (the system service starts it again at the next boot)."""
+    if has_service(a.dir):
+        service('stop')
     if agent_running(a.dir):
         os.kill(int(read_text(f'{a.dir}/pid')), signal.SIGTERM)
         for _ in range(50):
@@ -1147,11 +1309,19 @@ def cmd_status(a):
     age = time.time() - s['t']
     print(f"{s['me']} {s['ip']}" + (f'   (agent not running? status is {age:.0f}s old)' if age > 15 else ''))
     for n, p in s['peers'].items():
-        how = f"direct {p['ep']}" if p['up'] else f"relayed by {p['relay']}" if p['relay'] else 'offline'
+        how = (f"direct {p['ep']}" if p['up'] else 'offline' if not p['relay'] else f"relayed by {p['relay']}"
+               if p['through'] else f"offline (trying {p['relay']})")
         paths = ' '.join(f'{i}={r}ms' for i, r in sorted(p['paths'].items(), key=lambda x: x[1]))
         print(f"  {n:16}{p['ip']:15}{how:48}{paths}")
-    if s.get('mapped') is not None and inbound_text(a.dir):
-        print('可当入口（能被主动连入）：' + inbound_text(a.dir))
+    if os.path.exists(f'{a.dir}/roster.json'):
+        if inbound_text(a.dir):
+            print('能被主动连入：' + inbound_text(a.dir))
+        infos = {s['me']: s['info'], **{n: p['info'] for n, p in s['peers'].items() if p['up'] or p['relay']}}
+        can = [n for n, i in infos.items() if i.get('fwd')]
+        no = [f"{n}（{'防火墙不允许' if i['os'] == 'Linux' else i['os']}）" for n, i in infos.items() if 'os' in i and not i.get('fwd')]
+        print('能替别人中转：' + ('、'.join(can) or '无') + ('；不能：' + '、'.join(no) if no else ''))
+        if s['info']['os'] == 'Linux' and not s['info']['fwd']:
+            print('放行本机的命令见：meshlan firewall')
 
 
 def cmd_refresh(a):
@@ -1396,26 +1566,32 @@ def report_up(d, rec):
 def inbound_text(d):
     """Which members strangers can reach; the check runs from one member to the other"""
     st = read_json(f'{d}/status.json') or {}
-    found = {st.get('me'): st.get('inbound', {}), **{n: p['info'].get('inbound', {}) for n, p in st.get('peers', {}).items()}}
+    found = {st.get('me'): st.get('info', {}).get('inbound', {}), **{n: p['info'].get('inbound', {}) for n, p in st.get('peers', {}).items()}}
     return '；'.join(f"{n}（从 {'、'.join(x)} 验证）" for n, x in found.items() if x)
 
 
-def firewall_hint(d, forward=False):
-    """The firewalld command this machine would need as an entry. Only shown, never run."""
+def firewall_hint(d):
+    """The firewalld commands with which this machine could accept calls and relay. Only shown, never run."""
     port, dev = my_roster(d, admin=False)[0].net['port'], (read_json(f'{d}/local.json') or {}).get('interface', 'mesh0')
     if not shutil.which('firewall-cmd') or run('firewall-cmd', '--state', check=False).strip() != 'running':
         return
     zone = run('firewall-cmd', '--get-default-zone', check=False).strip()
-    args = [] if f'{port}-{port + 1}/udp' in run('firewall-cmd', f'--zone={zone}', '--list-ports', check=False).split() else [
-        f'--add-port={port}-{port + 1}/udp']
-    if forward and run('firewall-cmd', f'--get-zone-of-interface={dev}', check=False).strip() in ('', 'no zone'):
-        args.append(f'--add-interface={dev}')
-    if args:
-        print('本机的防火墙（firewalld）' + ('会拦住经本机转发的流量和' if '--add-interface=' + dev in args else '会拦住')
-              + '主动连入。程序不会自己改防火墙；如果要让本机当入口，请运行：')
-        for a in args:
-            print(f'  sudo firewall-cmd --permanent --zone={zone} {a}')
+    cmds = [] if f'{port}-{port + 1}/udp' in run('firewall-cmd', f'--zone={zone}', '--list-ports', check=False).split() else [
+        f'--zone={zone} --add-port={port}-{port + 1}/udp']
+    # An own zone, never the default one: zones forward between all their interfaces, so there
+    # members could go through this machine into its other networks.
+    own = run('firewall-cmd', f'--get-zone-of-interface={dev}', check=False).strip() in ('', 'no zone')
+    if own:
+        cmds += ['--new-zone=meshlan', '--zone=meshlan --add-forward', f'--zone=meshlan --add-interface={dev}']
+    if cmds:
+        print('可选：本机的防火墙（firewalld）会拦住主动连入' + ('，也不允许替其他成员中转' if own else '') + '。程序不会自己改防火墙；要放行的话，请运行：')
+        for c in cmds:
+            print(f'  sudo firewall-cmd --permanent {c}')
         print('  sudo firewall-cmd --reload')
+    if own:
+        print(f'这样只允许成员之间经 {dev} 中转，不能经本机进入其他网络。之后其他成员也不能通过虚拟 IP 访问本机的服务；\n'
+              '需要 SSH 的话，在 --reload 之前再运行：sudo firewall-cmd --permanent --zone=meshlan --add-service=ssh')
+    return bool(cmds)
 
 
 def report_inbound(d, seconds):
@@ -1423,10 +1599,16 @@ def report_inbound(d, seconds):
     while time.time() < end and not inbound_text(d):
         time.sleep(.5)
     t = inbound_text(d)
-    print('可当入口（能被主动连入）：' + t if t else
-          '入口检测：目前没有机器能被主动连入。现在的连接不受影响，但机器换到陌生网络后可能连不回来。')
+    print('能被主动连入：' + t if t else
+          '目前没有成员能被主动连入，都在防火墙或 NAT 后面。现有连接不受影响；但机器换到全新的网络后可能连不回来。')
     if not t:
         firewall_hint(d)
+
+
+def cmd_firewall(a):
+    """Show how to let this machine accept calls and relay. Changes nothing."""
+    if not firewall_hint(a.dir):
+        print('没有发现需要放行的 firewalld 规则。用其他防火墙的话，要放行的是：UDP 端口和端口+1，以及 mesh0 到 mesh0 的转发。')
 
 
 def invite_ssh(a, r, me):
@@ -1460,24 +1642,22 @@ def invite_ssh(a, r, me):
             sys.exit(f"{a.ssh} 是 {info['sys']}，不能直接复制本机的程序。请在那台机器上装好 meshlan，用邀请码加入。")
         if not info.get('nopass') and not sys.stdin.isatty():
             sys.exit(f'{a.ssh} 上的 sudo 需要密码，请在终端里运行这条命令。')
-        app = f'{a.remote_app}/meshlan'
+        remote(f'mkdir {tmp}/bin')
         with open(self_cmd()[-1], 'rb') as f:
             remote(f'cat > {tmp}/meshlan', f.read())
         if copy_wg:
             with open(wg, 'rb') as f:
-                remote(f'cat > {tmp}/wg', f.read())
-        call = f"{'' if frozen else info['py'] + ' '}{q(app)} --dir {q(a.remote_dir)}"
+                remote(f'cat > {tmp}/bin/wg', f.read())
+        py = '' if frozen else info['py'] + ' '
         path = 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; export PATH'
 
         def as_root(script):
             remote(f'cat > {tmp}/run.sh', f'set -e\n{path}\n{script}\n'.encode())
             if subprocess.run([*ssh, *(['-t'] if sys.stdin.isatty() else []), a.ssh, f'sudo sh {tmp}/run.sh']).returncode:
                 sys.exit(f'{a.ssh}: 安装没有完成')
-        print(f'在 {a.ssh} 上安装到 {a.remote_app} ……', flush=True)
-        as_root(f'mkdir -p {q(a.remote_app)}/bin\ninstall -m 755 {tmp}/meshlan {q(app)}\n'
-                + (f'mkdir -p /usr/local/bin; ln -sfn {app} /usr/local/bin/meshlan\n' if a.remote_app == APP else '')
-                + (f'install -m 755 {tmp}/wg {q(a.remote_app)}/bin/wg\n' if copy_wg else '')
-                + f'{call} hello > {tmp}/hello.json')
+        print(f'在 {a.ssh} 上安装到 {APP} ……', flush=True)
+        as_root(f'chmod 755 {tmp}/meshlan {tmp}/bin/* 2>/dev/null || true\n{py}{tmp}/meshlan install --no-wizard\n'
+                f'{py}{APP}/meshlan hello > {tmp}/hello.json')
         new = json.loads(remote(f'cat {tmp}/hello.json'))
         name = a.name or new['name']
         if not NAME.fullmatch(name):
@@ -1488,7 +1668,7 @@ def invite_ssh(a, r, me):
         state = read_json(f'{a.dir}/state.json') or {}
         state[st['me']] = {'eps': {}, 'info': {'t': 1, 'local': st['local']}}
         remote(f'cat > {tmp}/adopt.json', json.dumps({'roster': read_json(f'{a.dir}/roster.json'), 'state': state}).encode())
-        as_root(f'{call} adopt {tmp}/adopt.json')
+        as_root(f'{py}{APP}/meshlan adopt {tmp}/adopt.json')
     finally:
         remote(f'rm -rf {q(tmp)}')
     print(f"已加入：{rec['name']}，虚拟 IP {rec['ip']}。等待连接……", flush=True)
@@ -1504,45 +1684,52 @@ def cmd_device(a):
     if a.name in r.active():
         sys.exit(f'已经有叫 {a.name} 的成员。要重新生成配置，请先运行 meshlan remove {a.name}')
     st, state = read_json(f'{a.dir}/status.json'), read_json(f'{a.dir}/state.json') or {}
-    infos = {st['me']: {'local': st['local'], 'inbound': st.get('inbound', {})},
-             **{n: p['info'] for n, p in st['peers'].items() if p['up']}}
-    can = [n for n, m in r.active().items() if n in infos and m['agent'] and m.get('relay')]
-    entries = [n for n in can if infos[n].get('inbound')]
-    via = a.via or (entries or can or [None])[0]
-    if via not in can:
-        sys.exit(f"入口机器必须在线，并且是 Linux。可选：{'、'.join(can) or '无'}")
-    if a.endpoint:
-        if not re.fullmatch(r'(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):\d{1,5}', a.endpoint):
-            sys.exit('--endpoint 的格式是 地址:端口')
-        ep = a.endpoint
-    else:
-        eps = [k.split() for k, _ in sorted(state.get(via, {}).get('eps', {}).items(), key=lambda x: -x[1])]
-        found = [(ip, r.net['port']) for ip in infos[via].get('local', [])] + [(ip, int(x)) for ip, x in eps]
-        found = sorted((e for e in found if is_global(e[0])), key=lambda e: ':' in e[0])
-        if not found:
-            sys.exit(f'不知道 {via} 的公网地址，请用 --endpoint 地址:端口 指定（例如家里路由器转发的端口）。')
-        ep = fmt(found[0])
-    if via not in entries and not a.endpoint:
-        print(f'注意：还没有验证过 {via} 能被主动连入。设备很可能连不上，除非先在防火墙或路由器上放行 UDP {r.net["port"]}。')
-    if via == st['me']:
-        firewall_hint(a.dir, forward=True)
+    infos = {st['me']: {**st['info'], 'local': st['local']}, **{n: p['info'] for n, p in st['peers'].items() if p['up']}}
+    if a.endpoint and not re.fullmatch(r'(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):\d{1,5}', a.endpoint):
+        sys.exit('--endpoint 的格式是 地址:端口')
+
+    def address(n):
+        eps = [k.split() for k, _ in sorted(state.get(n, {}).get('eps', {}).items(), key=lambda x: -x[1])]
+        found = [(ip, r.net['port']) for ip in infos[n].get('local', [])] + [(ip, int(x)) for ip, x in eps]
+        return next(iter(sorted((e for e in found if is_global(e[0])), key=lambda e: ':' in e[0])), None)
+    # every member the device could connect to, best first; several give it spare configs
+    can = [n for n, m in r.active().items() if n in infos and m['agent'] and a.via in (None, n)]
+    can.sort(key=lambda n: (not infos[n].get('inbound'), not infos[n].get('fwd')))
+    ways = [(n, fmt(address(n))) for n in can if address(n)]
+    if a.endpoint and can:
+        ways = [(can[0], a.endpoint)]
+    open_ = [w for w in ways if infos[w[0]].get('inbound')]
+    ways = (open_ or ways)[:4]
+    if not ways:
+        sys.exit('没有在线的成员知道自己的公网地址，设备连不进来。可以用 --via 成员 --endpoint 地址:端口 指定（例如路由器转发的端口）。')
     wg = find_wg()
     priv = run(wg, 'genkey').strip()
-    rec = add_member(a.dir, me, a.name, run(wg, 'pubkey', stdin=priv).strip(), '', '', agent=False, via=via)
-    conf = (f"[Interface]\nPrivateKey = {priv}\nAddress = {rec['ip']}/32\nMTU = 1280\n\n"
-            f"[Peer]\nPublicKey = {r.members[via]['pub']}\nAllowedIPs = {r.net['subnet']}\n"
-            f"Endpoint = {ep}\nPersistentKeepalive = 25\n")
-    print(f"已添加 {a.name}，虚拟 IP {rec['ip']}，经 {via}（{ep}）进入网络。", flush=True)
-    if shutil.which('qrencode') and sys.stdout.isatty() and not a.out:
-        print(run('qrencode', '-t', 'ansiutf8', stdin=conf))
-        input('用手机上的 WireGuard 扫描。二维码里有私钥，扫完按回车清屏。')
-        print('\033[2J\033[3J\033[H', end='')
-        return
-    out = a.out or f'{a.name}.conf'
-    write_file(out, conf)
-    if os.environ.get('SUDO_UID') and not os.geteuid():
-        os.chown(out, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
-    print(f'配置已写入 {out}。把它导入官方 WireGuard，然后删除这个文件（里面有私钥）。')
+    rec = add_member(a.dir, me, a.name, run(wg, 'pubkey', stdin=priv).strip(), '', '', agent=False)
+    print(f"已添加 {a.name}，虚拟 IP {rec['ip']}。" + '；'.join(
+        f"{'备用配置' if i else '配置'}{i or ''}连到 {n}（{ep}）" for i, (n, ep) in enumerate(ways)), flush=True)
+    if not open_ and not a.endpoint:
+        print(f'注意：还没有验证过有成员能被主动连入。设备很可能连不上，除非先在防火墙或路由器上放行 UDP {r.net["port"]}。')
+    for n, _ in ways:
+        if not infos[n].get('fwd'):
+            print(f'注意：{n} 目前不能中转，经它连入的设备只能访问 {n} 自己。')
+    if len(ways) > 1:
+        print('官方 WireGuard 不会自动切换：一条连不上时，在设备上换成另一条。同一时间只开一条。')
+    qr = shutil.which('qrencode') and sys.stdout.isatty() and not a.out
+    stem, ext = os.path.splitext(a.out or f'{a.name}.conf')
+    for i, (n, ep) in enumerate(ways):
+        conf = (f"[Interface]\nPrivateKey = {priv}\nAddress = {rec['ip']}/32\nMTU = 1280\n\n"
+                f"[Peer]\nPublicKey = {r.members[n]['pub']}\nAllowedIPs = {r.net['subnet']}\n"
+                f"Endpoint = {ep}\nPersistentKeepalive = 25\n")
+        if qr:
+            print(run('qrencode', '-t', 'ansiutf8', stdin=conf))
+            input(f'（{i + 1}/{len(ways)}，连到 {n}）用手机上的 WireGuard 扫描。二维码里有私钥，扫完按回车清屏。')
+            print('\033[2J\033[3J\033[H', end='')
+            continue
+        out = f"{stem}{f'-{i}' if i else ''}{ext}"
+        write_file(out, conf)
+        if os.environ.get('SUDO_UID') and not os.geteuid():
+            os.chown(out, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
+        print(f'配置已写入 {out}。把它导入官方 WireGuard，然后删除这个文件（里面有私钥）。')
 
 
 def cmd_hello(a):
@@ -1618,7 +1805,7 @@ def cmd_join(a):
                     shown = mapped[good[0]]
                     print(f'\n回执码：  {make_reply(*shown)}\n\n请在对方的邀请界面输入它，对方就会向这里打洞。', flush=True)
                     if len(set(ports[good[0]].values())) > 1:
-                        print('注意：这里是“对称 NAT”，打洞多半不会成功，需要一台能被主动连入的入口机器。', flush=True)
+                        print('注意：这里是“对称 NAT”，打洞多半不会成功，请换一台能被主动连入的成员来发邀请。', flush=True)
                 elif now - t0 > 20:
                     shown = True
                     print('问不到本机的公网地址（可能不允许 UDP）。请换一台能直接连到的机器发邀请。', flush=True)
@@ -1720,9 +1907,6 @@ def cmd_admin(a):
     print('管理员：' + '、'.join(admins))
 
 
-APP = '/opt/meshlan'
-
-
 def is_package():
     """Started from a downloaded single file, .app or .sh, not from the installed copy"""
     packed = getattr(sys, 'frozen', False) or os.environ.get('MESHLAN_TOOLS')
@@ -1762,9 +1946,21 @@ def cmd_install(a):
         os.unlink(link)
     os.symlink(f'{app}/meshlan', link)
     print(f'已安装到 {app}，命令是 meshlan。', flush=True)
-    if running:
-        run(link, '--dir', a.dir, 'up', '--background')
-        print('程序已更新并重新启动。', flush=True)
+    managed = a.dir == CONFIG and (MAC or bool(a.prefix) or os.path.isdir('/run/systemd/system'))
+    if managed:
+        packed = getattr(sys, 'frozen', False) or os.environ.get('MESHLAN_TOOLS')
+        os.makedirs(os.path.dirname(a.prefix + UNIT), exist_ok=True)
+        write_file(a.prefix + UNIT, service_text([*([] if packed else [os.path.realpath(sys.executable)]), f'{APP}/meshlan']), 0o644)
+        if not a.prefix:
+            if shutil.which('restorecon'):
+                run('restorecon', '-RF', app, UNIT, check=False)
+            service('enable')
+            print('已注册为系统服务：开机自动启动，异常退出会自动重启。', flush=True)
+    else:
+        print('这台机器没有 systemd，不能注册为系统服务；重启后要自己运行 meshlan up --background。', flush=True)
+    if not a.prefix and (running or managed and configured(a.dir)):
+        start_agent(a.dir) if managed else run(link, '--dir', a.dir, 'up', '--background')
+        print('程序已启动。', flush=True)
     if not a.no_wizard and sys.stdin.isatty():
         for k in ('SCIE', 'MESHLAN_TOOLS'):
             os.environ.pop(k, None)
@@ -1774,13 +1970,18 @@ def cmd_install(a):
 
 def cmd_uninstall(a):
     """Remove the program. Keys and network stay in /etc/meshlan unless --purge."""
+    if has_service(a.dir) and not a.prefix:
+        service('remove')
     if os.path.isdir(a.dir):
-        cmd_down(a)
+        if not a.prefix:
+            cmd_down(a)
         if a.purge:
             shutil.rmtree(a.dir)
-    for f in (a.prefix + '/usr/local/bin/meshlan',):
-        if os.path.islink(f):
-            os.unlink(f)
+    link = a.prefix + '/usr/local/bin/meshlan'
+    if os.path.islink(link):
+        os.unlink(link)
+    if a.prefix and os.path.exists(a.prefix + UNIT):
+        os.unlink(a.prefix + UNIT)
     shutil.rmtree(a.prefix + APP, ignore_errors=True)
     print('已卸载。' + ('' if a.purge else f'密钥和网络配置还在 {a.dir}。'))
 
@@ -1791,7 +1992,7 @@ def cmd_wizard(a):
         if input(f'把 meshlan 安装到这台机器（{APP}）？[Y/n] ').strip().lower() in ('n', 'no'):
             return
         return cmd_install(a)
-    if any(os.path.exists(f'{a.dir}/{f}') for f in ('roster.json', 'boot.json')):
+    if configured(a.dir):
         start_agent(a.dir)
         cmd_status(a)
         print('\n1) 邀请新电脑（显示邀请码）\n2) 通过 SSH 直接安装到另一台电脑\n3) 添加手机或 Windows（官方 WireGuard）\n4) 退出')
@@ -1822,7 +2023,7 @@ def cmd_wizard(a):
 
 COMMANDS = {'create': cmd_create, 'invite': cmd_invite, 'join': cmd_join, 'device': cmd_device, 'members': cmd_members,
             'remove': cmd_remove, 'leave': cmd_leave, 'admin': cmd_admin, 'up': cmd_up, 'down': cmd_down, 'status': cmd_status,
-            'refresh': cmd_refresh, 'init': cmd_init, 'export': cmd_export, 'install': cmd_install, 'uninstall': cmd_uninstall, 'hello': cmd_hello, 'adopt': cmd_adopt}
+            'refresh': cmd_refresh, 'firewall': cmd_firewall, 'init': cmd_init, 'export': cmd_export, 'install': cmd_install, 'uninstall': cmd_uninstall, 'hello': cmd_hello, 'adopt': cmd_adopt}
 
 
 def main():
@@ -1830,7 +2031,7 @@ def main():
     ap.add_argument('--dir', default='/etc/meshlan', help='network.json, name, private.key, state')
     sub = ap.add_subparsers(dest='cmd', metavar='command', help='without a command: interactive wizard')
     defaults = {'name': None, 'ssh': None, 'code': None, 'subnet': '10.213.77.0/24', 'port': 47800,
-                'no_stun': False, 'via': None, 'endpoint': None, 'out': None, 'prefix': '', 'no_wizard': False, 'purge': False, 'yes': False, 'remote_app': '/opt/meshlan', 'remote_dir': '/etc/meshlan'}
+                'no_stun': False, 'via': None, 'endpoint': None, 'out': None, 'prefix': '', 'no_wizard': False, 'purge': False, 'yes': False}
     ap.set_defaults(f=cmd_wizard, **defaults)
     sp = {}
     for c, f in COMMANDS.items():
@@ -1841,13 +2042,11 @@ def main():
     sp['create'].add_argument('--subnet', default=defaults['subnet'])
     sp['create'].add_argument('--port', type=int, default=defaults['port'], help='UDP port, also uses port+1')
     sp['invite'].add_argument('--ssh', metavar='HOST', help='install on this host over ssh and add it, no code needed')
-    sp['invite'].add_argument('--remote-app', default=defaults['remote_app'], help='(with --ssh) program folder there')
-    sp['invite'].add_argument('--remote-dir', default=defaults['remote_dir'], help='(with --ssh) config folder there')
     for c in ('invite', 'join'):
         sp[c].add_argument('--no-stun', action='store_true', help='never ask a public STUN server')
     sp['join'].add_argument('code', nargs='?', help='asked for if missing')
     sp['device'].add_argument('name')
-    sp['device'].add_argument('--via', metavar='MEMBER', help='the member it connects to; default: one that is reachable')
+    sp['device'].add_argument('--via', metavar='MEMBER', help='only make a config for this member; default: chosen automatically, with spares')
     sp['device'].add_argument('--endpoint', metavar='HOST:PORT', help='public address of that member')
     sp['device'].add_argument('--out', metavar='FILE', help='write the config here instead of showing a QR code')
     sp['remove'].add_argument('name')

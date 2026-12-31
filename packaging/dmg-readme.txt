@@ -10,4 +10,4 @@ meshlan（原型预发布版）
 如果没有“仍要打开”，把 meshlan 拖到“应用程序”，然后在“终端”里运行：
   xattr -dr com.apple.quarantine /Applications/meshlan.app
 
-以后在“终端”里运行 meshlan 即可打开向导。卸载：meshlan uninstall
+安装后它是系统服务，开机自动启动。以后在“终端”里运行 meshlan 即可打开向导。卸载：meshlan uninstall
