@@ -2,7 +2,7 @@
 [lift]
 name = "meshlan"
 description = "meshlan prototype agent"
-platforms = ["macos-aarch64", "macos-x86_64"]
+platforms = ["macos-aarch64"]
 
 [lift.scie_jump]
 version = "1.13.1"
@@ -17,6 +17,12 @@ flavor = "install_only_stripped"
 [[lift.files]]
 name = "meshlan.py"
 
+[[lift.files]]
+name = "tools.tar.gz"
+type = "tar.gz"
+
 [[lift.commands]]
 exe = "#{cpython:python}"
 args = ["-I", "{meshlan.py}"]
+[lift.commands.env.replace]
+MESHLAN_TOOLS = "{tools.tar.gz}"

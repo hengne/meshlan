@@ -37,10 +37,18 @@ def run(*cmd, check=True, stdin=None):
     return r.stdout
 
 
+def bundled():
+    """Folder with the tools that came with the program (wg, wireguard-go)"""
+    return os.environ.get('MESHLAN_TOOLS') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin')
+
+
+def find_tool(name):
+    local = os.path.join(bundled(), name)
+    return shutil.which(name) or (local if os.access(local, os.X_OK) else None)
+
+
 def find_wg():
-    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bin', 'wg')
-    wg = shutil.which('wg') or (local if os.access(local, os.X_OK) else None)
-    return wg or sys.exit('wg not found: install wireguard-tools')
+    return find_tool('wg') or sys.exit('wg not found: install wireguard-tools')
 
 
 def log(*a):
@@ -689,7 +697,7 @@ class Agent:
         if MAC:   # untested so far
             f = f'{self.dir}/tun.name'
             env = dict(os.environ, WG_TUN_NAME_FILE=f)
-            subprocess.run(['wireguard-go', 'utun'], env=env, check=True)
+            subprocess.run([find_tool('wireguard-go') or sys.exit('wireguard-go not found'), 'utun'], env=env, check=True)
             self.dev = open(f).read().strip()
         else:
             run('ip', 'link', 'del', self.dev, check=False)
@@ -1050,7 +1058,21 @@ def cmd_init(a):
 
 
 def self_cmd():
-    return [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, os.path.abspath(__file__)]
+    """Command line that starts this program again"""
+    if getattr(sys, 'frozen', False):         # Linux single file (PyInstaller)
+        return [sys.executable]
+    if os.environ.get('SCIE'):                # macOS single file
+        return [os.environ['SCIE']]
+    return [sys.executable, *(['-I'] if sys.flags.isolated else []), os.path.abspath(__file__)]
+
+
+def become_root():
+    """Continue as root: asks for the password if needed"""
+    if os.geteuid():
+        tools = [f'MESHLAN_TOOLS={bundled()}'] if os.environ.get('MESHLAN_TOOLS') and not os.environ.get('SCIE') else []
+        if subprocess.run(['sudo', '-n', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            print('需要管理员权限。', file=sys.stderr, flush=True)
+        os.execvp('sudo', ['sudo', *(['env', *tools] if tools else []), *self_cmd(), *sys.argv[1:]])
 
 
 def agent_lock(d):
@@ -1178,7 +1200,7 @@ def host_name():
 
 def not_configured(d):
     if any(os.path.exists(f'{d}/{f}') for f in ('roster.json', 'boot.json', 'network.json')):
-        sys.exit(f'这台机器已经有网络配置（{d}）。')
+        sys.exit(f'这台机器已经有网络配置（{d}）。要重新加入或换一个网络，先在这台机器上运行：meshlan leave')
 
 
 def my_roster(d, admin=True):
@@ -1453,6 +1475,7 @@ def invite_ssh(a, r, me):
                 sys.exit(f'{a.ssh}: 安装没有完成')
         print(f'在 {a.ssh} 上安装到 {a.remote_app} ……', flush=True)
         as_root(f'mkdir -p {q(a.remote_app)}/bin\ninstall -m 755 {tmp}/meshlan {q(app)}\n'
+                + (f'mkdir -p /usr/local/bin; ln -sfn {app} /usr/local/bin/meshlan\n' if a.remote_app == APP else '')
                 + (f'install -m 755 {tmp}/wg {q(a.remote_app)}/bin/wg\n' if copy_wg else '')
                 + f'{call} hello > {tmp}/hello.json')
         new = json.loads(remote(f'cat {tmp}/hello.json'))
@@ -1697,10 +1720,77 @@ def cmd_admin(a):
     print('管理员：' + '、'.join(admins))
 
 
+APP = '/opt/meshlan'
+
+
+def is_package():
+    """Started from a downloaded single file, .app or .sh, not from the installed copy"""
+    packed = getattr(sys, 'frozen', False) or os.environ.get('MESHLAN_TOOLS')
+    return bool(packed) and not os.path.realpath(self_cmd()[-1]).startswith(APP + '/')
+
+
+def cmd_install(a):
+    """Install this program on this machine (Linux, macOS) and start the wizard."""
+    app, link = a.prefix + APP, a.prefix + '/usr/local/bin/meshlan'
+    running = not a.prefix and os.path.isdir(a.dir) and agent_running(a.dir)
+    if running:
+        cmd_down(a)
+    new = f'{app}.new'
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new, mode=0o755)
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    if getattr(sys, 'frozen', False):
+        shutil.copy(sys.executable, f'{new}/meshlan')
+    elif os.environ.get('MESHLAN_TOOLS'):     # brings its own Python: install that too, so that
+        shutil.copytree(sys.prefix, f'{new}/python', symlinks=True)     # root never runs a user's files
+        shutil.copy(os.path.abspath(__file__), f'{new}/meshlan.py')
+        shutil.copytree(bundled(), f'{new}/bin')
+        with open(f'{new}/meshlan', 'w') as f:
+            f.write(f'#!/bin/sh\nexec {shlex.quote(app)}/python/bin/python3 -I {shlex.quote(app)}/meshlan.py "$@"\n')
+    else:
+        shutil.copy(os.path.abspath(__file__), f'{new}/meshlan')
+        if os.path.isdir(bundled()):
+            shutil.copytree(bundled(), f'{new}/bin')
+    os.chmod(f'{new}/meshlan', 0o755)
+    if not a.prefix:
+        for d, _, files in os.walk(new):
+            for x in (d, *(os.path.join(d, f) for f in files)):
+                os.chown(x, 0, 0, follow_symlinks=False)
+    shutil.rmtree(app, ignore_errors=True)
+    os.rename(new, app)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(link)
+    os.symlink(f'{app}/meshlan', link)
+    print(f'已安装到 {app}，命令是 meshlan。', flush=True)
+    if running:
+        run(link, '--dir', a.dir, 'up', '--background')
+        print('程序已更新并重新启动。', flush=True)
+    if not a.no_wizard and sys.stdin.isatty():
+        for k in ('SCIE', 'MESHLAN_TOOLS'):
+            os.environ.pop(k, None)
+        os.environ['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+        os.execv(link, [link])
+
+
+def cmd_uninstall(a):
+    """Remove the program. Keys and network stay in /etc/meshlan unless --purge."""
+    if os.path.isdir(a.dir):
+        cmd_down(a)
+        if a.purge:
+            shutil.rmtree(a.dir)
+    for f in (a.prefix + '/usr/local/bin/meshlan',):
+        if os.path.islink(f):
+            os.unlink(f)
+    shutil.rmtree(a.prefix + APP, ignore_errors=True)
+    print('已卸载。' + ('' if a.purge else f'密钥和网络配置还在 {a.dir}。'))
+
+
 def cmd_wizard(a):
     """Ask what to do."""
-    if os.geteuid():
-        sys.exit('向导需要管理员权限，请用 sudo 运行。')
+    if is_package():
+        if input(f'把 meshlan 安装到这台机器（{APP}）？[Y/n] ').strip().lower() in ('n', 'no'):
+            return
+        return cmd_install(a)
     if any(os.path.exists(f'{a.dir}/{f}') for f in ('roster.json', 'boot.json')):
         start_agent(a.dir)
         cmd_status(a)
@@ -1732,7 +1822,7 @@ def cmd_wizard(a):
 
 COMMANDS = {'create': cmd_create, 'invite': cmd_invite, 'join': cmd_join, 'device': cmd_device, 'members': cmd_members,
             'remove': cmd_remove, 'leave': cmd_leave, 'admin': cmd_admin, 'up': cmd_up, 'down': cmd_down, 'status': cmd_status,
-            'refresh': cmd_refresh, 'init': cmd_init, 'export': cmd_export, 'hello': cmd_hello, 'adopt': cmd_adopt}
+            'refresh': cmd_refresh, 'init': cmd_init, 'export': cmd_export, 'install': cmd_install, 'uninstall': cmd_uninstall, 'hello': cmd_hello, 'adopt': cmd_adopt}
 
 
 def main():
@@ -1740,7 +1830,7 @@ def main():
     ap.add_argument('--dir', default='/etc/meshlan', help='network.json, name, private.key, state')
     sub = ap.add_subparsers(dest='cmd', metavar='command', help='without a command: interactive wizard')
     defaults = {'name': None, 'ssh': None, 'code': None, 'subnet': '10.213.77.0/24', 'port': 47800,
-                'no_stun': False, 'via': None, 'endpoint': None, 'out': None, 'remote_app': '/opt/meshlan', 'remote_dir': '/etc/meshlan'}
+                'no_stun': False, 'via': None, 'endpoint': None, 'out': None, 'prefix': '', 'no_wizard': False, 'purge': False, 'yes': False, 'remote_app': '/opt/meshlan', 'remote_dir': '/etc/meshlan'}
     ap.set_defaults(f=cmd_wizard, **defaults)
     sp = {}
     for c, f in COMMANDS.items():
@@ -1766,10 +1856,19 @@ def main():
     sp['admin'].add_argument('name')
     sp['up'].add_argument('--background', action='store_true')
     sp['adopt'].add_argument('file')
+    sp['install'].add_argument('--no-wizard', action='store_true')
+    sp['uninstall'].add_argument('--purge', action='store_true', help='also delete the keys and the network')
+    for c in ('install', 'uninstall'):
+        sp[c].add_argument('--prefix', default='', help=argparse.SUPPRESS)      # for tests
     for c in ('init', 'export'):
         sp[c].add_argument('name')
     a = ap.parse_args()
-    a.f(a)
+    if a.dir == ap.get_default('dir') and not a.prefix and sys.platform != 'win32':
+        become_root()
+    try:
+        a.f(a)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit('\n已中断。')
 
 
 if __name__ == '__main__':
