@@ -28,7 +28,9 @@ done
 for k in 1 2; do ns nat$k nft -f - <<X || { say "FAIL firewall setup"; exit 1; }
 table ip f { chain p { type nat hook postrouting priority 100;
   iifname "laptop" udp sport 47800 snat to 20.$((k+2)).0.10:5${k}100
+  iifname "laptop" udp sport 47801 snat to 20.$((k+2)).0.10:5${k}101
   iifname "phone"  udp sport 47800 snat to 20.$((k+2)).0.10:5${k}200
+  iifname "phone"  udp sport 47801 snat to 20.$((k+2)).0.10:5${k}201
   oifname "e0" masquerade random; }
  chain i { type filter hook input priority 0; policy accept; iifname "e0" ct state established,related accept; iifname "e0" drop; }
  chain c { type filter hook forward priority 0; policy accept; iifname "e0" ct state established,related accept; iifname "e0" drop;
@@ -36,3 +38,4 @@ table ip f { chain p { type nat hook postrouting priority 100;
 }
 X
 done
+move() { ip -n $1 link set w$2 down; ip -n $1 link set w$3 up; ip -n $1 route add default via 192.168.$3$4.1; }

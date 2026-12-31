@@ -37,7 +37,6 @@ expect() { # seconds "a>b c>d" text : all pings must succeed at the same time wi
 route() { # seconds host peer regex text
   for _ in $(seq $(($1*2))); do ns $2 "${MESHLAN[@]}" --dir /mnt/$2 status 2>/dev/null | grep -E "^  $3 " | grep -qE "$4" && { say "PASS $5"; return; }; sleep .5; done
   say "FAIL $5"; ns $2 "${MESHLAN[@]}" --dir /mnt/$2 status; tail -12 /mnt/$2/log; exit 1; }
-move() { ip -n $1 link set w$2 down; ip -n $1 link set w$3 up; ip -n $1 route add default via 192.168.$3$4.1; }
 phone_up() { ip -n phone link add wg0 type wireguard; ns phone $WG setconf wg0 /mnt/phone.wg; ip -n phone addr add 10.213.77.5/24 dev wg0; ip -n phone link set wg0 up; }
 FIX="srv1>srv2 srv2>srv1 srv1>home home>srv2"; LAP="laptop>srv1 laptop>srv2 laptop>home srv1>laptop srv2>laptop"; PH="phone>srv1 phone>srv2 phone>home srv2>phone"
 for h in srv1 srv2 home laptop; do [ $S = lan ] && [ $h = laptop ] || up $h; done

@@ -317,6 +317,77 @@ def join_open(secret, data):
     return None
 
 
+# Public STUN servers: asked only when a machine behind NAT has to tell its address to somebody
+# it is not connected to yet. They see the public address, nothing else.
+STUN = os.environ.get('MESHLAN_STUN', 'stun.l.google.com:19302 stun.cloudflare.com:3478 stun.miwifi.com:3478').split()
+COOKIE = b'\x21\x12\xa4\x42'
+PUNCH = b'MJ0'     # content does not matter: it opens our own firewall for the answer
+
+
+def stun_servers():
+    """[(ip, port)], at most two per address family"""
+    out = {4: [], 6: []}
+    for x in STUN:
+        host, port = x.rsplit(':', 1)
+        with contextlib.suppress(OSError):
+            for a in socket.getaddrinfo(host, int(port), type=socket.SOCK_DGRAM):
+                v = 6 if ':' in a[4][0] else 4
+                if len(out[v]) < 2 and not any(host == h for h, _ in out[v]):
+                    out[v].append((host, a[4][:2]))
+    return [list(a) for v in out for _, a in out[v]]
+
+
+def stun_request(tid):
+    return b'\0\1\0\0' + COOKIE + tid
+
+
+def stun_answer(data):
+    """(transaction id, ip, port) from a STUN reply, else None"""
+    if len(data) < 20 or data[:2] != b'\1\1' or data[4:8] != COOKIE:
+        return None
+    i = 20
+    while i + 8 <= len(data):
+        t, n = struct.unpack('!HH', data[i:i + 4])
+        v = data[i + 4:i + 4 + n]
+        if t == 0x20 and n in (8, 20):
+            ip = bytes(a ^ b for a, b in zip(v[4:], data[4:20]))
+            return data[8:20], str(ipaddress.ip_address(ip)), struct.unpack('!H', v[2:4])[0] ^ 0x2112
+        i += 4 + n + (-n % 4)
+    return None
+
+
+def port_sockets(port):
+    """{4: socket, 6: socket} on one UDP port"""
+    out = {}
+    for fam, v in ((socket.AF_INET, 4), (socket.AF_INET6, 6)):
+        s = out[v] = socket.socket(fam, socket.SOCK_DGRAM)
+        if v == 6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind(('', port))
+    return out
+
+
+def is_global(ip):
+    return ipaddress.ip_address(ip).is_global
+
+
+def make_reply(ip, port):
+    """Short code telling the inviting side where to send: 13 characters for IPv4"""
+    b = ipaddress.ip_address(ip).packed + struct.pack('!H', port)
+    c = base64.b32encode(b + hashlib.sha256(b).digest()[:2]).decode().rstrip('=')
+    return '-'.join(c[i:i + 4] for i in range(0, len(c), 4))
+
+
+def read_reply(text):
+    c = re.sub(r'[\s-]', '', text).upper()
+    with contextlib.suppress(ValueError):
+        b = base64.b32decode(c + '=' * (-len(c) % 8))
+        if len(b) in (8, 20) and hashlib.sha256(b[:-2]).digest()[:2] == b[-2:]:
+            ep = [str(ipaddress.ip_address(b[:-4])), struct.unpack('!H', b[-4:-2])[0]]
+            return ep if valid_ep(ep) else None
+    return None
+
+
 def pack_addr(ip, wport, jport):
     a = ipaddress.ip_address(ip)
     return bytes([a.version]) + a.packed + struct.pack('!HH', wport, jport)
@@ -378,7 +449,7 @@ class Peer:
         self.last_use = 0
         self.slot = None; self.hold = 0
         self.up = False; self.relay = None
-        self.sent_roster = 0
+        self.sent_roster = self.t_knock = 0
 
 
 class Agent:
@@ -388,6 +459,7 @@ class Agent:
         self.pub = run(self.wg, 'pubkey', stdin=read_text(f'{d}/private.key')).strip()
         self.roster, self.boot, self.created = None, None, False
         self.inv, self.joins, self.mtimes = {}, {}, {}
+        self.mapped, self.ports, self.tids, self.t_stun, self.inbound = {}, {}, {}, 0, {}
         if os.path.exists(f'{d}/roster.json'):
             self.roster = Roster(data=read_json(f'{d}/roster.json'))
             if not self.roster.epochs:
@@ -499,12 +571,82 @@ class Agent:
         self.inv = {i: x for i, x in self.inv.items() if now < x['expires'] + 120}
         self.joins = {k: j for k, j in self.joins.items() if j['id'] in self.inv}
 
+    # ---- own address as seen from outside --------------------------------
+    def find_mapping(self, now):
+        """While stun.json asks for it: learn the public address of both our UDP ports, and keep it alive."""
+        want = read_json(f'{self.dir}/stun.json') or {}
+        if now > want.get('until', 0) or now < self.t_stun:
+            return
+        self.t_stun, servers = now + 15, [tuple(x) for x in want['servers']]
+        for srv in servers:
+            tid = os.urandom(12)
+            self.tids[tid] = srv
+            self.send(self.p6 if ':' in srv[0] else self.p4, stun_request(tid), srv)
+        # WireGuard owns its port. If a connected member already told us how it sees us, fine;
+        # otherwise borrow the port for a moment. Connections survive that.
+        seen = {}
+        for k, t in self.state[self.me]['eps'].items():
+            ip, port = k.split()
+            if now - t < 4 * HEARTBEAT and is_global(ip):
+                seen['w6' if ':' in ip else 'w4'] = [ip, int(port)]
+        self.mapped.update(seen)
+        natted = [k for k in ('w4', 'w6') if k not in seen and (
+            k not in self.mapped or self.mapped[k][0] not in self.locals)]
+        servers = [x for x in servers if ('w6' if ':' in x[0] else 'w4') in natted]
+        if servers:
+            run(self.wg, 'set', self.dev, 'listen-port', '0')
+            socks = {}
+            try:
+                socks, tids, end = port_sockets(self.port), {}, time.time() + .8
+                for v in (4, 6):
+                    srv = next((x for x in servers if (':' in x[0]) == (v == 6)), None)
+                    if srv and source_for(srv[0]):
+                        tids[os.urandom(12)] = v
+                        self.send(socks[v], stun_request([*tids][-1]), srv)
+                while tids and time.time() < end:
+                    for s in select.select(list(socks.values()), [], [], max(0, end - time.time()))[0]:
+                        r = stun_answer(s.recv(2048))
+                        if r and tids.pop(r[0], None):
+                            self.mapped['w6' if ':' in r[1] else 'w4'] = [r[1], r[2]]
+            except OSError as e:
+                log('stun:', e)
+            finally:
+                for s in socks.values():
+                    s.close()
+                run(self.wg, 'set', self.dev, 'listen-port', str(self.port))
+        self.mapped['t'], self.t_save = now, now + .5      # leave time for the other answers
+
+    def on_stun(self, r):
+        srv = self.tids.pop(r[0], None)
+        if srv:
+            k = 'j6' if ':' in r[1] else 'j4'
+            self.ports.setdefault(k, {})[srv] = r[2]
+            self.mapped[k] = [r[1], r[2]]
+            self.mapped['symmetric'] = len(set(self.ports.get('j4', {}).values())) > 1
+
+    def punch(self):
+        for x in self.inv.values():
+            if not x['closed']:
+                for ip, port in x['punch']:
+                    self.send(self.p6 if ':' in ip else self.p4, PUNCH, (ip, port))
+
+    def check_inbound(self, now):
+        """Knock on every member from a fresh port: only a machine open to strangers hears it."""
+        for p in self.peers.values():
+            if p.up and p.token and now > p.t_knock:
+                p.t_knock = now + 600
+                eps = [k.split()[0] for k in self.state[p.name]['eps']]
+                for ip in {x for x in self.addresses(p)[1] + eps if is_global(x)}:
+                    with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                        self.send(s, self.seal(p.token, {'u': self.me, 't': now}), (ip, self.port + 1))
+
     # ---- joining ---------------------------------------------------------
     def merge_invites(self, other):
         for i, x in other.items():
-            mine = self.inv.setdefault(i, {'secret': x['secret'], 'expires': float(x['expires']), 'closed': '', 'denied': []})
+            mine = self.inv.setdefault(i, {'secret': x['secret'], 'expires': float(x['expires']), 'closed': '', 'denied': [], 'punch': []})
             mine['closed'] = max(mine['closed'], str(x.get('closed', '')))
             mine['denied'] = sorted({*mine['denied'], *x.get('denied', [])})
+            mine['punch'] = [e for e in x.get('punch', []) if valid_ep(e)][:4] or mine['punch']
 
     def merge_joins(self, other):
         new = False
@@ -638,7 +780,8 @@ class Agent:
             self.locals = loc
         self.state[self.me]['info'] = {
             't': now, 'local': loc, 'os': platform.system(), 'load': round(os.getloadavg()[0], 2),
-            'up': [p.name for p in self.peers.values() if p.up]}
+            'up': [p.name for p in self.peers.values() if p.up],
+            'inbound': {n: ip for n, (t, ip) in self.inbound.items() if now - t < 1500}}
 
     def resolve(self):
         for p in self.peers.values():
@@ -701,7 +844,7 @@ class Agent:
         moved = self.changed > p.last_rx and now - self.changed > 4
         up = now - p.last_rx < limit and not moved
         if up != p.up:
-            p.up = up
+            p.up, p.t_knock = up, now + 2
             self.t_save = 0       # tell the command line right away
             log(f'{p.name}: ' + (f'UP via {fmt(p.ep)}' if up else 'down'))
         # somebody else heard this peer more recently than we did, at another address: go there
@@ -780,14 +923,23 @@ class Agent:
         data, src = s.recvfrom(4096)
         if self.roster and data[:3] == JOIN:
             return self.on_join(s, data, src)
+        r = stun_answer(data)
+        if r:
+            return self.on_stun(r)
+        if data == PUNCH:
+            return
         if not hmac.compare_digest(hmac.new(self.token.encode(), data[32:], hashlib.sha256).digest(), data[:32]):
             return
         m, now = json.loads(data[32:]), time.time()
         ip, sport = src[0], src[1]
-        p = self.peers.get(m.get('q') or m.get('r'))
+        p = self.peers.get(m.get('q') or m.get('r') or m.get('u'))
         if not p or not p.token:
             return
-        if 'q' in m:
+        if 'u' in m:
+            if abs(now - m['t']) < 60 and p.name not in self.inbound:
+                self.t_save = 0
+            self.inbound[p.name] = (now, ip)
+        elif 'q' in m:
             self.send(s, self.seal(p.token, {'r': self.me, 't': m['t'], 'to': m['to'], 'you': [ip, sport]}), src)
             use = m.get('use')
             if use and m['t'] > p.last_use and valid_ep((use, self.port)):
@@ -829,6 +981,7 @@ class Agent:
                 t_tick = now + .5
                 if self.roster:
                     self.watch_files(now)
+                    self.find_mapping(now)
                 if now - self.t_resolve > 300:
                     self.t_resolve = now
                     self.resolve()
@@ -844,10 +997,13 @@ class Agent:
                 if now >= t_probe:
                     t_probe = now + PROBE
                     self.probe(now)
+                    self.punch()
+                    self.check_inbound(now)
                 if now >= self.t_save:
                     self.t_save = now + 5
                     self.save('state.json', self.state)
-                    self.save('status.json', {'me': self.me, 'ip': self.ip, 't': now, 'local': self.locals, 'peers': {
+                    self.save('status.json', {'me': self.me, 'ip': self.ip, 't': now, 'local': self.locals, 'mapped': self.mapped,
+                                              'inbound': self.state[self.me]['info']['inbound'], 'peers': {
                         p.name: {'ip': p.ip, 'up': p.up, 'relay': p.relay, 'ep': fmt(p.ep) if p.ep else None,
                                  'seen': p.last_rx, 'info': self.state[p.name]['info'],
                                  'paths': {i: round(x['rtt'], 2) for i, x in p.paths.items()
@@ -951,6 +1107,8 @@ def cmd_status(a):
         how = f"direct {p['ep']}" if p['up'] else f"relayed by {p['relay']}" if p['relay'] else 'offline'
         paths = ' '.join(f'{i}={r}ms' for i, r in sorted(p['paths'].items(), key=lambda x: x[1]))
         print(f"  {n:16}{p['ip']:15}{how:48}{paths}")
+    if s.get('mapped') is not None and inbound_text(a.dir):
+        print('可当入口（能被主动连入）：' + inbound_text(a.dir))
 
 
 def cmd_refresh(a):
@@ -1058,26 +1216,52 @@ def cmd_create(a):
     print(f'网络已建立。本机：{name}，虚拟 IP {rec["ip"]}，是第一台机器，也是管理员。')
 
 
-def reach_addrs(local, port):
+def reach_addrs(local, port, mapped=()):
     """Addresses for an invitation: public IPv4, private IPv4, public IPv6"""
-    def rank(ip):
-        x = ipaddress.ip_address(ip)
-        return (x.version == 6) + (x.is_private and x.version == 4) * .5 + (x.is_private and x.version == 6) * 9
-    return [(ip, port, port + 1) for ip in sorted(local, key=rank) if rank(ip) < 9][:5]
+    def rank(x):
+        ip = ipaddress.ip_address(x[0])
+        return (ip.version == 6) + (ip.is_private and ip.version == 4) * .5 + (ip.is_private and ip.version == 6) * 9
+    out = {ip: (ip, port, port + 1) for ip in local}
+    out.update({x[0]: tuple(x) for x in mapped})
+    return [x for x in sorted(out.values(), key=rank) if rank(x) < 9][:5]
 
 
-def make_invite(d, r):
+def ask_mapping(d, until):
+    """Let the agent find out our address behind NAT; empty if there is no NAT."""
     st = read_json(f'{d}/status.json')
-    port = r.net['port']
-    members = r.active()
-    entries = [(st['me'], reach_addrs(st['local'], port))]
-    entries += [(n, reach_addrs(p['info'].get('local', []), port)) for n, p in st['peers'].items() if p['up'] and n in members][:2]
-    secret, expires = os.urandom(16), time.time() + INVITE_TTL
+    if any(is_global(ip) and ':' not in ip for ip in st['local']):
+        return {}
+    print('本机在路由器（NAT）后面，正在向公共 STUN 服务器询问自己的公网地址……', flush=True)
+    t0 = time.time()
+    write_file(f'{d}/stun.json', json.dumps({'servers': stun_servers(), 'until': until}))
+    while time.time() < t0 + 6:
+        m = (read_json(f'{d}/status.json') or {}).get('mapped', {})
+        if m.get('t', 0) > t0 - 15 and {'w4', 'j4'} <= set(m):
+            break
+        time.sleep(.2)
+    if m.get('symmetric'):
+        print('注意：这里是“对称 NAT”，别人很难直接连进来。最好换一台机器发邀请。', flush=True)
+    return m
+
+
+def make_invite(d, r, stun=True):
+    secret, expires, port, members = os.urandom(16), time.time() + INVITE_TTL, r.net['port'], r.active()
+    m = ask_mapping(d, expires) if stun else {}
+    mine = [(m[w][0], m[w][1], m[j][1] if j in m else port + 1) for w, j in (('w4', 'j4'), ('w6', 'j6')) if w in m]
+    st, state = read_json(f'{d}/status.json'), read_json(f'{d}/state.json') or {}
+    entries = [(st['me'], reach_addrs(st['local'], port, mine))]
+    # machines known to be open to strangers first
+    others = sorted((n for n, p in st['peers'].items() if p['up'] and n in members),
+                    key=lambda n: not st['peers'][n]['info'].get('inbound'))[:2]
+    for n in others:
+        eps = [k.split() for k in state.get(n, {}).get('eps', {})]
+        entries.append((n, reach_addrs(st['peers'][n]['info'].get('local', []), port,
+                                       [(ip, int(w), port + 1) for ip, w in eps if is_global(ip)])))
     code = make_code(r.netid, secret, expires, r.net,
                      [(n, members[n]['ip'], members[n]['pub'], ad) for n, ad in entries if ad])
     inv = {k: x for k, x in read_json(f'{d}/invites.json', {}).items() if x['expires'] > time.time()}
     i = invite_id(secret).hex()
-    inv[i] = {'secret': secret.hex(), 'expires': expires, 'closed': '', 'denied': []}
+    inv[i] = {'secret': secret.hex(), 'expires': expires, 'closed': '', 'denied': [], 'punch': []}
     write_file(f'{d}/invites.json', json.dumps(inv))
     return i, code, expires
 
@@ -1091,15 +1275,23 @@ def change_invite(d, i, **kw):
     write_file(f'{d}/invites.json', json.dumps(inv))
 
 
+typed = bytearray()
+
+
 def read_line(timeout):
-    """A line typed by the user, or None"""
-    if select.select([sys.stdin], [], [], timeout)[0]:
-        line = sys.stdin.readline()
-        if not line:              # stdin closed: just wait
-            time.sleep(timeout)
+    """A line typed by the user, or None. Own buffer: select() does not see lines Python has read ahead."""
+    if b'\n' not in typed:
+        if not select.select([0], [], [], timeout)[0]:
             return None
-        return line.strip()
-    return None
+        data = os.read(0, 4096)
+        if not data:              # stdin closed: just wait
+            time.sleep(timeout)
+        typed.extend(data)
+    line, nl, rest = typed.partition(b'\n')
+    if not nl:
+        return None
+    typed[:] = rest
+    return line.decode(errors='replace').strip()
 
 
 def cmd_invite(a):
@@ -1108,11 +1300,11 @@ def cmd_invite(a):
     start_agent(a.dir)
     if a.ssh:
         return invite_ssh(a, r, me)
-    i, code, expires = make_invite(a.dir, r)
+    i, code, expires = make_invite(a.dir, r, not a.no_stun)
     print(f'邀请码（{INVITE_TTL // 60} 分钟内有效，只能用一次，等于临时钥匙，不要发到群里）：\n\n{code}\n')
     if shutil.which('qrencode') and sys.stdout.isatty():
         print(run('qrencode', '-t', 'ansiutf8', code))
-    print('在新机器上运行 meshlan join，粘贴上面这段。等待对方……', flush=True)
+    print('在新机器上运行 meshlan join，粘贴上面这段。\n如果对方显示“回执码”，请在这里输入它，然后回车。等待对方……', flush=True)
     asked, current = set(), None
     try:
         while time.time() < expires:
@@ -1123,7 +1315,16 @@ def cmd_invite(a):
                 print(f"\n{current['name']}（{current['os']}）请求加入，来自 {fmt(current['ep'])}\n"
                       f"指纹 {fingerprint(current['pub'])}，请核对与对方屏幕上显示的一致。\n同意吗？[y/n] ", end='', flush=True)
             line = read_line(.5)
-            if not line or not current:
+            if not line:
+                continue
+            ep = read_reply(line)
+            if ep:
+                punch = (read_json(f'{a.dir}/invites.json')[i]['punch'] + [ep])[-4:]
+                change_invite(a.dir, i, punch=punch)
+                print('收到回执码，正在打洞……', flush=True)
+                continue
+            if not current:
+                print('这不是有效的回执码，请检查后重新输入。', flush=True)
                 continue
             if line.lower() in ('y', 'yes'):
                 rec = add_member(a.dir, me, current['name'], current['pub'], current['ssh'], current['os'])
@@ -1137,13 +1338,32 @@ def cmd_invite(a):
         print('邀请码已过期。')
     finally:
         change_invite(a.dir, i, closed='-')
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f'{a.dir}/stun.json')
 
 
 def report_up(d, rec):
     up = wait_up(d, rec['pub'], 45)
     if not up:
         sys.exit(f"{rec['name']} 已是成员，但 45 秒内还没有连上。可以稍后运行 meshlan status 查看。")
-    print(f"✓ {rec['name']} 已连上：{up[1]['ep']}，虚拟 IP {rec['ip']}")
+    print(f"✓ {rec['name']} 已连上：{up[1]['ep']}，虚拟 IP {rec['ip']}", flush=True)
+    report_inbound(d, 8)
+
+
+def inbound_text(d):
+    """Which members strangers can reach; the check runs from one member to the other"""
+    st = read_json(f'{d}/status.json') or {}
+    found = {st.get('me'): st.get('inbound', {}), **{n: p['info'].get('inbound', {}) for n, p in st.get('peers', {}).items()}}
+    return '；'.join(f"{n}（从 {'、'.join(x)} 验证）" for n, x in found.items() if x)
+
+
+def report_inbound(d, seconds):
+    end = time.time() + seconds
+    while time.time() < end and not inbound_text(d):
+        time.sleep(.5)
+    t = inbound_text(d)
+    print('可当入口（能被主动连入）：' + t if t else
+          '入口检测：目前没有机器能被主动连入。现在的连接不受影响，但机器换到陌生网络后可能连不回来。')
 
 
 def invite_ssh(a, r, me):
@@ -1243,15 +1463,15 @@ def cmd_join(a):
     if not NAME.fullmatch(name):
         sys.exit('机器名只能用字母、数字和 . _ -')
     # speak from the WireGuard port, so that the others learn the address WireGuard will have
-    socks = {}
-    for fam, v in ((socket.AF_INET, 4), (socket.AF_INET6, 6)):
-        s = socks[v] = socket.socket(fam, socket.SOCK_DGRAM)
-        if v == 6:
-            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        s.bind(('', port))
+    try:
+        socks = port_sockets(port)
+    except OSError as e:
+        sys.exit(f'UDP 端口 {port} 不可用（{e.strerror}）。是否已有另一个 meshlan 在运行？')
     print(f'本机：{name}\n指纹 {fingerprint(pub)}（对方会看到同样的指纹）\n正在联系网络……', flush=True)
     req = {'k': 'req', 'name': name, 'pub': pub, 'ssh': ssh, 'os': platform.system(), 'local': own_addresses()[0]}
-    t0, nxt, told, ans = time.time(), 0, False, {}
+    t0, nxt, t_stun, ans = time.time(), 0, 0, {}
+    tids, mapped, ports, shown = {}, {}, {}, None
+    theirs = [ip for e in c['entries'] for ip, _, _ in e['addrs']]
     while ans.get('k') != 'ok':
         now = time.time()
         if now > c['expires']:
@@ -1262,12 +1482,42 @@ def cmd_join(a):
             for e in c['entries']:
                 for ip, _, jport in e['addrs']:
                     Agent.send(socks[6 if ':' in ip else 4], pkt, (ip, jport))
-            if not ans and now - t0 > 10 and not told:
-                told = True
-                print('还没有收到回应。请确认对方仍停在邀请界面，或者换一台能直接连到的机器发邀请。', flush=True)
+            if not ans and now - t0 > 5 and now > t_stun and not a.no_stun:
+                if not t_stun:
+                    print('对方的防火墙挡住了直接连接。正在向公共 STUN 服务器询问本机的公网地址……', flush=True)
+                t_stun = now + 15          # repeated, to keep the mapping alive
+                for srv in stun_servers():
+                    v = 6 if ':' in srv[0] else 4
+                    for ip in theirs:         # a VPN may carry the traffic to them, but not to the STUN server
+                        src = source_for(ip) if is_global(ip) and (':' in ip) == (v == 6) else None
+                        if src and src != source_for(srv[0]) and valid_ep((src, port)):
+                            mapped[v], ports[v] = (src, port), {'vpn': port}
+                    tid = os.urandom(12)
+                    tids[tid] = tuple(srv)
+                    Agent.send(socks[6 if ':' in srv[0] else 4], stun_request(tid), tuple(srv))
+                t_show = now + 1.5
+            if not ans and t_stun and now > t_show and not shown:
+                # the family the other side has too; IPv4 first, because its code is shorter
+                ok = [v for v in (4, 6) if v in mapped and any(is_global(i) and (':' in i) == (v == 6) for i in theirs)]
+                good = [v for v in ok if len(set(ports[v].values())) == 1] or ok
+                if good:
+                    shown = mapped[good[0]]
+                    print(f'\n回执码：  {make_reply(*shown)}\n\n请在对方的邀请界面输入它，对方就会向这里打洞。', flush=True)
+                    if len(set(ports[good[0]].values())) > 1:
+                        print('注意：这里是“对称 NAT”，打洞多半不会成功，需要一台能被主动连入的入口机器。', flush=True)
+                elif now - t0 > 20:
+                    shown = True
+                    print('问不到本机的公网地址（可能不允许 UDP）。请换一台能直接连到的机器发邀请。', flush=True)
         for s in select.select(list(socks.values()), [], [], .3)[0]:
             try:
                 data, src = s.recvfrom(4096)
+                r = stun_answer(data)
+                if r and r[0] in tids:
+                    v, srv = 6 if ':' in r[1] else 4, tids.pop(r[0])
+                    if 'vpn' not in ports.get(v, {}):
+                        mapped[v] = (r[1], r[2])
+                        ports.setdefault(v, {})[srv] = r[2]
+                    continue
                 m = join_open(c['secret'], data)
             except (OSError, ValueError):
                 continue
@@ -1298,7 +1548,8 @@ def cmd_join(a):
     up = wait_up(a.dir, None, 45)
     if not up:
         sys.exit('隧道 45 秒内没有连通。程序会继续在后台尝试，可用 meshlan status 查看。')
-    print(f'✓ 已连上 {up[0]}：{up[1]["ep"]}')
+    print(f'✓ 已连上 {up[0]}：{up[1]["ep"]}', flush=True)
+    report_inbound(a.dir, 8)
 
 
 def cmd_members(a):
@@ -1395,7 +1646,7 @@ def main():
     ap.add_argument('--dir', default='/etc/meshlan', help='network.json, name, private.key, state')
     sub = ap.add_subparsers(dest='cmd', metavar='command', help='without a command: interactive wizard')
     defaults = {'name': None, 'ssh': None, 'code': None, 'subnet': '10.213.77.0/24', 'port': 47800,
-                'remote_app': '/opt/meshlan', 'remote_dir': '/etc/meshlan'}
+                'no_stun': False, 'remote_app': '/opt/meshlan', 'remote_dir': '/etc/meshlan'}
     ap.set_defaults(f=cmd_wizard, **defaults)
     sp = {}
     for c, f in COMMANDS.items():
@@ -1408,6 +1659,8 @@ def main():
     sp['invite'].add_argument('--ssh', metavar='HOST', help='install on this host over ssh and add it, no code needed')
     sp['invite'].add_argument('--remote-app', default=defaults['remote_app'], help='(with --ssh) program folder there')
     sp['invite'].add_argument('--remote-dir', default=defaults['remote_dir'], help='(with --ssh) config folder there')
+    for c in ('invite', 'join'):
+        sp[c].add_argument('--no-stun', action='store_true', help='never ask a public STUN server')
     sp['join'].add_argument('code', nargs='?', help='asked for if missing')
     sp['remove'].add_argument('name')
     sp['leave'].add_argument('--yes', action='store_true', help='do not ask')

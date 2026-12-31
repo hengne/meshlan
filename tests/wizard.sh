@@ -1,16 +1,18 @@
 #!/bin/bash
 # Joining with the wizard commands in the simulated network, rootless.
 #   ./tests/wizard.sh             all scenarios in parallel
-#   ./tests/wizard.sh <scenario>  code | misuse
+#   ./tests/wizard.sh <scenario>  code | misuse | nat-fw | fw-fw | nat-nat | sym (last four: nobody is reachable from outside)
 cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
 if [ -z "$1" ]; then
-  T=$(mktemp -d); for s in ${SCENARIOS:-code misuse}; do "$0" $s > $T/$s 2>&1 & done; wait
+  T=$(mktemp -d); for s in ${SCENARIOS:-code misuse nat-fw fw-fw nat-nat sym}; do "$0" $s > $T/$s 2>&1 & done; wait
   cat $T/*; ! grep -q FAIL $T/*; r=$?; rm -rf $T; exit $r
 fi
 [ -n "$SIM" ] || SIM=1 exec unshare -Urnm --propagation private --pid --fork --mount-proc --kill-child "$0" "$1"
 S=$1; say() { printf "[%-6s] %s\n" $S "$*"; }; mount -t tmpfs t /run; mount -t tmpfs t /mnt; mkdir -p /run/netns
 read -ra MESHLAN <<< "${MESHLAN:-/usr/bin/python3 meshlan.py}"; export PATH=$PWD/bin:$PATH; unset SUDO_USER
 . tests/net.sh
+export MESHLAN_STUN="20.2.0.1:3478 20.2.0.10:3478"
+ns net /usr/bin/python3 tests/stun_server.py 20.2.0.1 & ns home /usr/bin/python3 tests/stun_server.py 20.2.0.10 &
 m() { local h=$1; shift; mkdir -p /mnt/$h; ns $h "${MESHLAN[@]}" --dir /mnt/$h "$@"; }
 die() { say "FAIL $*"; for f in /mnt/*/log /mnt/*.out; do echo "--- $f"; tail -15 $f; done; exit 1; }
 await() { for _ in $(seq $(($1*5))); do grep -q "$3" $2 2>/dev/null && return; sleep .2; done; return 1; }
@@ -24,6 +26,13 @@ join() { # inviter newcomer: whole join by code, compares the fingerprints
   await 15 /mnt/$1.out '请求加入' || die "$2: request does not arrive at $1"
   local fp=$(grep -oE '指纹 [0-9a-f-]{19}' /mnt/$2.out); grep -q "$fp" /mnt/$1.out || die "fingerprints differ"
   echo y >&7; wait $J || die "$2: join failed"; wait $INV || die "$1: invite failed"; say "PASS $2 joins with a code from $1 ($((SECONDS-t0)) s)"; }
+punch() { # inviter newcomer: neither side reachable, reply code needed
+  local t0=$SECONDS; invite $1; m $2 join --name $2 "$CODE" > /mnt/$2.out 2>&1 7>&- & local J=$!
+  await 20 /mnt/$2.out '^回执码' || die "$2: no reply code"; local R=$(sed -n 's/^回执码：  //p' /mnt/$2.out)
+  grep -q 请求加入 /mnt/$1.out && die "request arrived without punching: the test proves nothing"
+  echo wrong >&7; echo "$R" >&7; await 15 /mnt/$1.out 请求加入 || die "punching failed"; grep -q 这不是有效的回执码 /mnt/$1.out || die "typo accepted"
+  echo y >&7; wait $J || die "$2: join failed"; wait $INV || die "$1: invite failed"; pings 20 "$1>$2 $2>$1" || die "no ping"
+  say "PASS $2 joins $1 with reply code $R ($((SECONDS-t0)) s)"; }
 same() { # hosts: identical member lists
   for _ in $(seq 40); do [ "$(for h in $1; do m $h members | sort | md5sum; done | sort -u | wc -l)" = 1 ] && return; sleep .3; done; return 1; }
 case $S in
@@ -49,5 +58,14 @@ case $S in
    m srv1 join --name srv1 "$CODE" > /mnt/srv1.out 2>&1 7>&- & J=$!; for _ in $(seq 50); do [ $(grep -c 请求加入 /mnt/home.out) = 2 ] && break; sleep .2; done; echo y >&7; wait $J || die "srv1"; wait $INV; say "PASS same invitation still works for the right machine"
    m srv2 join --name srv2 "$CODE" > /mnt/srv2.out 2>&1 && die "code used twice"; grep -q 已经用过 /mnt/srv2.out || die "no message"; say "PASS code works only once"
    m home create > /mnt/x.out 2>&1 && die "second create"; say "PASS create does not overwrite an existing network";;
+ nat-fw) m laptop create --name laptop >/dev/null || die create; punch laptop srv1; grep -q '目前没有机器能被主动连入' /mnt/laptop.out || die "entry check"; say "PASS entry check: none"
+   sleep 25; pings 5 "laptop>srv1 srv1>laptop" || die "lost later"; say "PASS still connected later"
+   grep -q STUN /mnt/srv1.out || die; punch laptop home; pings 40 "home>laptop laptop>home" || die home; say "PASS third machine joins";;
+ fw-fw) m srv1 create --name srv1 >/dev/null || die create; punch srv1 srv2; grep -q STUN /mnt/srv1.out && die "asked STUN without need"; say "PASS inviter with a public address does not ask STUN";;
+ nat-nat) move phone 1 2 2; m laptop create --name laptop >/dev/null || die create; punch laptop phone;;
+ sym) ns nat1 nft flush chain ip f p; ns nat1 nft add rule ip f p oifname e0 masquerade random; m srv1 create --name srv1 >/dev/null || die create
+   invite srv1; m laptop join --name laptop "$CODE" > /mnt/laptop.out 2>&1 7>&- & await 25 /mnt/laptop.out '^回执码' || die "no code"; await 3 /mnt/laptop.out 对称 || die "no warning"
+   say "PASS symmetric NAT is recognised and explained"; kill $INV
+   m home create --name home > /dev/null || die; pkill -9 -f 'mnt/laptop join' || die "pkill"; for _ in $(seq 20); do pgrep -f 'mnt/laptop join' >/dev/null || break; sleep .1; done; join home laptop; pings 20 "home>laptop laptop>home" || die; grep -q '可当入口.*home' /mnt/home.out || die "home not recognised as entry"; say "PASS with an entry machine it joins; home is recognised as entry";;
 esac
 grep -l Traceback /mnt/*/log /mnt/*.out && die "traceback"; grep -h 'bad packet' /mnt/*/log && die "bad packets"; say "done in ${SECONDS}s"
