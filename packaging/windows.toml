@@ -1,7 +1,7 @@
 # Built by packaging/build-release.sh with https://github.com/a-scie/lift
 [lift]
-name = "meshlan-config"
-description = "meshlan config tool (limited: no agent on Windows)"
+name = "meshlan"
+description = "meshlan helper (limited: no agent on Windows)"
 platforms = ["windows-x86_64"]
 
 [lift.scie_jump]
