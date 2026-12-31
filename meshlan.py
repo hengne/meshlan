@@ -10,8 +10,8 @@ UDP ports:  port    WireGuard
             port+1  path probes between agents (HMAC, key exchanged inside the tunnel)
             port+2  gossip, bound to the virtual IP only
 """
-import argparse, hashlib, hmac, ipaddress, json, os, platform, select, shutil, signal
-import socket, subprocess, sys, time
+import argparse, base64, contextlib, functools, hashlib, hmac, ipaddress, json, os, platform
+import re, select, shlex, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 HEARTBEAT = 3      # s between gossip messages
 PROBE = 2          # s between path probes
@@ -20,7 +20,14 @@ SLOT = 3           # s spent on one candidate address while a peer is down
 DOWN = 12          # s of silence: agent peer is down
 DOWN_PLAIN = 60    # same for plain WireGuard peers (phone), which only send keepalives
 KEEP_EPS = 4       # remembered addresses per member
+INVITE_TTL = 600   # s an invitation is valid
 MAC = sys.platform == 'darwin'
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
+WGKEY = re.compile(r'[A-Za-z0-9+/]{43}=')
+SSHKEY = re.compile(r'ssh-ed25519 [A-Za-z0-9+/]{68}')
+# interfaces whose addresses are useless to other machines, or belong to another overlay network
+VIRTUAL = re.compile(r'(lo\d*$|zt|tailscale|feth|docker|br-|virbr|veth|podman|cni|lxc|awdl|llw|anpi|bridge|ap\d|mesh)')
+OVERLAYS = ('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
 
 
 def run(*cmd, check=True, stdin=None):
@@ -69,6 +76,294 @@ def source_for(ip):
         return None
 
 
+def interfaces():
+    """[(interface, ip, prefix length)] of this machine."""
+    out = []
+    if MAC:
+        dev = None
+        for line in run('ifconfig').splitlines():
+            if line[:1].strip():
+                dev = line.split(':')[0]
+            f = line.split()
+            if f[:1] == ['inet']:
+                mask = f[f.index('netmask') + 1]
+                out.append((dev, f[1], bin(int(mask, 16)).count('1')))
+            elif f[:1] == ['inet6'] and 'deprecated' not in f:
+                out.append((dev, f[1].split('%')[0], int(f[f.index('prefixlen') + 1])))
+    else:
+        for i in json.loads(run('ip', '-j', 'addr')):
+            out += [(i['ifname'], a['local'], a['prefixlen']) for a in i['addr_info']
+                    if 'local' in a and not a.get('deprecated')]
+    return out
+
+
+def own_addresses():
+    """(addresses other machines may reach us at, networks of other overlays)"""
+    good, other = [], [ipaddress.ip_network(x) for x in OVERLAYS]
+    allif = interfaces()
+    other += [ipaddress.ip_network(f'{ip}/{n}', strict=False) for dev, ip, n in allif
+              if re.match(r'zt|tailscale|feth', dev) and not ip.startswith('fe80')]
+    for dev, ip, _ in allif:
+        a = ipaddress.ip_address(ip)
+        if not VIRTUAL.match(dev) and valid_ep((ip, 1)) and not any(a.version == x.version and a in x for x in other):
+            good.append(ip)
+    return good, other
+
+
+# ---- signed member list ----------------------------------------------------
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()
+
+
+def body_of(rec):
+    return {k: v for k, v in rec.items() if k != 'sig'}
+
+
+def sign(keyfile, kind, netid, body):
+    """Ed25519 signature made by ssh-keygen, which every supported system has."""
+    r = subprocess.run(['ssh-keygen', '-q', '-Y', 'sign', '-n', 'meshlan', '-f', keyfile],
+                       input=f'{kind}\n{netid}\n'.encode() + canon(body), capture_output=True)
+    if r.returncode:
+        raise RuntimeError('ssh-keygen sign: ' + r.stderr.decode().strip())
+    return ''.join(r.stdout.decode().split('-----')[2].split())
+
+
+@functools.lru_cache(maxsize=4096)
+def verify_raw(pub, msg, sig):
+    if not SSHKEY.fullmatch(pub) or not re.fullmatch(r'[A-Za-z0-9+/=]{100,2000}', sig):
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        with open(f'{d}/allowed', 'w') as f:
+            f.write(f'm namespaces="meshlan" {pub}\n')
+        with open(f'{d}/sig', 'w') as f:
+            f.write('-----BEGIN SSH SIGNATURE-----\n' + '\n'.join(re.findall('.{1,70}', sig))
+                    + '\n-----END SSH SIGNATURE-----\n')
+        return subprocess.run(['ssh-keygen', '-Y', 'verify', '-f', f'{d}/allowed', '-I', 'm', '-n', 'meshlan',
+                               '-s', f'{d}/sig'], input=msg, capture_output=True).returncode == 0
+
+
+def verify(pub, kind, netid, rec):
+    return verify_raw(pub, f'{kind}\n{netid}\n'.encode() + canon(body_of(rec)), str(rec.get('sig', '')))
+
+
+class Roster:
+    """Who belongs to the network. Everybody holds a copy; only admins can sign changes.
+
+    epochs   chain of admin lists. Epoch 0 is made by the founder and its hash is the network
+             id; each later one is signed by an admin of the one before.
+    members  one record per name, signed by a current admin. The higher serial wins, so copies
+             that changed independently merge without conflict. Removal is a record too.
+    """
+    def __init__(self, netid=None, data=None):
+        self.netid, self.epochs, self.members = netid, [], {}
+        if data:
+            self.merge(data)
+
+    def dump(self):
+        return {'epochs': self.epochs, 'members': self.members}
+
+    def hash(self):
+        return hashlib.sha256(canon(self.dump())).hexdigest()[:16]
+
+    @property
+    def net(self):
+        return self.epochs[0]['net']
+
+    @property
+    def admins(self):
+        return self.epochs[-1]['admins']
+
+    @staticmethod
+    def id_of(epoch):
+        return hashlib.sha256(canon(body_of(epoch))).hexdigest()[:32]
+
+    def check_epoch(self, e, before):
+        ok = isinstance(e, dict) and isinstance(e.get('admins'), dict) and e['admins'] and all(
+            NAME.fullmatch(n) and SSHKEY.fullmatch(k) for n, k in e['admins'].items())
+        if not ok or e.get('n') != len(before):
+            return False
+        if not before:
+            net = ipaddress.ip_network(e['net']['subnet'])
+            return (net.version == 4 and net.is_private and 0 < e['net']['port'] < 65533 and e['by'] in e['admins'].values()
+                    and self.netid in (None, self.id_of(e)) and verify(e['by'], 'epoch', '', e))
+        return (e.get('prev') == self.id_of(before[-1]) and e['by'] in before[-1]['admins'].values()
+                and verify(e['by'], 'epoch', self.id_of(before[0]), e))
+
+    def check_member(self, name, r):
+        try:
+            return (r['name'] == name and bool(NAME.fullmatch(name)) and bool(WGKEY.fullmatch(r['pub']))
+                    and isinstance(r['serial'], int) and isinstance(r['hints'], list)
+                    and all(isinstance(h, str) and re.fullmatch(r'[A-Za-z0-9.:-]{1,100}', h) for h in r['hints'])
+                    and ipaddress.ip_address(r['ip']) in ipaddress.ip_network(self.net['subnet'])
+                    and r['by'] in self.admins.values() and verify(r['by'], 'member', self.netid, r))
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def merge(self, data):
+        """Take over everything newer that is properly signed. True if something changed."""
+        changed, theirs = False, data.get('epochs', [])
+        if len(theirs) > len(self.epochs) and theirs[:len(self.epochs)] == self.epochs:
+            chain = list(self.epochs)
+            for e in theirs[len(chain):]:
+                if not self.check_epoch(e, chain):
+                    break
+                chain.append(e)
+            if len(chain) > len(self.epochs):
+                self.epochs, changed = chain, True
+                self.netid = self.id_of(chain[0])
+                self.members = {n: r for n, r in self.members.items() if self.check_member(n, r)}
+        if not self.epochs:
+            return False
+        for n, r in data.get('members', {}).items():
+            cur = self.members.get(n)
+            if cur != r and isinstance(r, dict) and self.check_member(n, r) and (
+                    not cur or (r['serial'], canon(r)) > (cur['serial'], canon(cur))):
+                self.members[n], changed = r, True
+        return changed
+
+    def active(self):
+        """Members in use. If two admins gave out the same address, one record wins everywhere."""
+        out, ips = {}, {}
+        for n, r in sorted(self.members.items(), key=lambda x: hashlib.sha256(canon(x[1])).digest()):
+            if not r.get('removed') and r['ip'] not in ips and r['pub'] not in ips:
+                ips[r['ip']] = ips[r['pub']] = n
+                out[n] = r
+        return dict(sorted(out.items(), key=lambda x: ipaddress.ip_address(x[1]['ip'])))
+
+    def by_pub(self, pub):
+        return next((r for r in self.active().values() if r['pub'] == pub), None)
+
+    # changes, made on an admin's machine
+    def put(self, keyfile, by, name, **fields):
+        old = self.members.get(name, {})
+        rec = {**body_of(old), 'name': name, **fields, 'serial': old.get('serial', 0) + 1, 'by': by}
+        rec['sig'] = sign(keyfile, 'member', self.netid, rec)
+        if not self.check_member(name, rec):
+            raise RuntimeError('refused: invalid member record')
+        self.members[name] = rec
+
+    def set_admins(self, keyfile, pub, admins):
+        e = {'n': len(self.epochs), 'admins': admins, 'prev': self.id_of(self.epochs[-1]), 'by': pub}
+        e['sig'] = sign(keyfile, 'epoch', self.netid, e)
+        if not self.check_epoch(e, self.epochs):
+            raise RuntimeError('refused: invalid admin list')
+        orphans = [n for n, r in self.members.items() if r['by'] not in admins.values()]
+        self.epochs.append(e)
+        for n in orphans:         # records signed by a former admin must be signed again
+            self.put(keyfile, pub, n)
+
+    def free_ip(self):
+        used = {r['ip'] for r in self.members.values()}
+        return next(str(i) for i in ipaddress.ip_network(self.net['subnet']).hosts() if str(i) not in used)
+
+
+def write_file(path, data, mode=0o600):
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), 'w') as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+@contextlib.contextmanager
+def edit_roster(d, netid=None):
+    """Lock roster.json, hand it out for changes and save it. Agent and commands both use this."""
+    import fcntl
+    with open(f'{d}/lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        r = Roster(netid, read_json(f'{d}/roster.json'))
+        before = r.hash()
+        yield r
+        if r.hash() != before:
+            write_file(f'{d}/roster.json', json.dumps(r.dump(), indent=1))
+
+
+def fingerprint(pub):
+    h = hashlib.sha256(pub.encode()).hexdigest()
+    return '-'.join(h[i:i + 4] for i in range(0, 16, 4))
+
+
+# ---- invitations -------------------------------------------------------------
+# Joining happens on port+1, outside the tunnel. The one-time secret in the code only
+# authenticates these messages; it gives no access to the network. An admin has to accept.
+JOIN = b'MJ1'
+
+
+def invite_id(secret):
+    return hashlib.sha256(b'id' + secret).digest()[:8]
+
+
+def join_packet(secret, obj):
+    b = json.dumps(obj).encode()
+    return JOIN + invite_id(secret) + hmac.new(secret, b, hashlib.sha256).digest() + b
+
+
+def join_open(secret, data):
+    if data[:11] == JOIN + invite_id(secret) and hmac.compare_digest(
+            hmac.new(secret, data[43:], hashlib.sha256).digest(), data[11:43]):
+        return json.loads(data[43:])
+    return None
+
+
+def pack_addr(ip, wport, jport):
+    a = ipaddress.ip_address(ip)
+    return bytes([a.version]) + a.packed + struct.pack('!HH', wport, jport)
+
+
+def make_code(netid, secret, expires, net, entries):
+    """entries: [(name, ip, pub, [(address, wireguard port, join port)])]"""
+    sub = ipaddress.ip_network(net['subnet'])
+    b = struct.pack('!BI', 1, int(expires)) + bytes.fromhex(netid) + secret
+    b += sub.network_address.packed + struct.pack('!BHB', sub.prefixlen, net['port'], len(entries))
+    for name, ip, pub, addrs in entries:
+        b += bytes([len(name)]) + name.encode() + ipaddress.ip_address(ip).packed + base64.b64decode(pub)
+        b += bytes([len(addrs)]) + b''.join(pack_addr(*a) for a in addrs)
+    b += hashlib.sha256(b).digest()[:3]
+    return 'mesh1-' + base64.urlsafe_b64encode(b).decode().rstrip('=')
+
+
+def read_code(code):
+    code = ''.join(code.split())
+    try:
+        if not code.startswith('mesh1-'):
+            raise ValueError
+        b = base64.urlsafe_b64decode(code[6:] + '=' * (-len(code[6:]) % 4))
+        if hashlib.sha256(b[:-3]).digest()[:3] != b[-3:] or b[0] != 1:
+            raise ValueError
+        pos = 1
+
+        def take(n):
+            nonlocal pos
+            pos += n
+            return b[pos - n:pos]
+        out = {'expires': struct.unpack('!I', take(4))[0], 'netid': take(16).hex(), 'secret': take(16)}
+        addr = ipaddress.ip_address(take(4))
+        plen, port, n = struct.unpack('!BHB', take(4))
+        out['net'], out['entries'] = {'subnet': f'{addr}/{plen}', 'port': port}, []
+        for _ in range(n):
+            name = take(take(1)[0]).decode()
+            e = {'name': name, 'ip': str(ipaddress.ip_address(take(4))), 'pub': base64.b64encode(take(32)).decode(), 'addrs': []}
+            for _ in range(take(1)[0]):
+                ip = ipaddress.ip_address(take(4 if take(1) == b'\4' else 16))
+                e['addrs'].append((str(ip), *struct.unpack('!HH', take(4))))
+            out['entries'].append(e)
+        return out
+    except (ValueError, IndexError, struct.error, UnicodeDecodeError):
+        raise SystemExit('邀请码不完整或有误，请重新复制整段（以 mesh1- 开头）。') from None
+
+
 class Peer:
     def __init__(self, name, m):
         self.name, self.ip, self.pub = name, m['ip'], m['pubkey']
@@ -83,32 +378,166 @@ class Peer:
         self.last_use = 0
         self.slot = None; self.hold = 0
         self.up = False; self.relay = None
+        self.sent_roster = 0
 
 
 class Agent:
     def __init__(self, d):
         self.dir = d
-        self.cfg = json.load(open(f'{d}/network.json'))
-        self.me = open(f'{d}/name').read().strip()
-        m = self.cfg['members'][self.me]
-        self.ip, self.hints, self.port = m['ip'], m.get('hints', []), self.cfg['port']
-        self.net = ipaddress.ip_network(self.cfg['subnet'])
-        self.exclude = [ipaddress.ip_network(x) for x in self.cfg.get('exclude', [])] + [self.net]
-        self.peers = {n: Peer(n, x) for n, x in self.cfg['members'].items()
-                      if n != self.me and x.get('pubkey')}
-        self.by_ip = {p.ip: p for p in self.peers.values()}
-        self.wg, self.dev = find_wg(), self.cfg.get('interface', 'mesh0')
+        self.wg = find_wg()
+        self.pub = run(self.wg, 'pubkey', stdin=read_text(f'{d}/private.key')).strip()
+        self.roster, self.boot, self.created = None, None, False
+        self.inv, self.joins, self.mtimes = {}, {}, {}
+        if os.path.exists(f'{d}/roster.json'):
+            self.roster = Roster(data=read_json(f'{d}/roster.json'))
+            if not self.roster.epochs:
+                sys.exit(f'{d}/roster.json is damaged')
+        elif os.path.exists(f'{d}/boot.json'):    # just accepted, member list not received yet
+            self.boot = read_json(f'{d}/boot.json')
+            self.roster = Roster(self.boot['netid'])
+        self.local = read_json(f'{d}/local.json', {})
+        self.peers, self.by_ip, self.state = {}, {}, {}
+        self.configure()
         self.token = os.urandom(16).hex()
-        # shared state, one record per member:
-        #   eps  {"ip port": time somebody last received authenticated traffic from there}
-        #   info self-reported data, newest wins
-        self.state = {n: {'eps': {}, 'info': {'t': 0}} for n in self.cfg['members']}
         try:
-            self.merge(json.load(open(f'{d}/state.json')))
+            self.merge(json.loads(read_text(f'{d}/state.json')))
         except (OSError, ValueError):
             pass
         self.locals, self.changed = [], 0
+        self.sources, self.ifs, self.t_ifs = None, [], 0
         self.t_resolve = 0
+
+    def make_cfg(self):
+        if not self.roster:        # static mode: network.json written by hand
+            cfg = json.loads(read_text(f'{self.dir}/network.json'))
+            return cfg, read_text(f'{self.dir}/name').strip()
+        if self.roster.epochs:
+            net = self.roster.net
+            members = {n: {**r, 'pubkey': r['pub']} for n, r in self.roster.active().items()}
+        else:
+            net = self.boot['net']
+            members = {e['name']: {'ip': e['ip'], 'pubkey': e['pub'], 'hints': [a[0] for a in e['addrs']]}
+                       for e in self.boot['entries']}
+            members[self.boot['name']] = {'ip': self.boot['ip'], 'pubkey': self.pub}
+        me = next((n for n, m in members.items() if m['pubkey'] == self.pub), None)
+        if not me:
+            sys.exit('this machine is not (or no longer) a member of the network')
+        return {'exclude': list(OVERLAYS), **self.local, 'subnet': net['subnet'], 'port': net['port'],
+                'members': members}, me
+
+    def configure(self):
+        """(Re)build the peer list; keeps running connections of unchanged members."""
+        self.cfg, self.me = self.make_cfg()
+        members = self.cfg['members']
+        m = members[self.me]
+        self.ip, self.hints, self.port = m['ip'], m.get('hints', []), self.cfg['port']
+        self.dev = self.dev if self.created else self.cfg.get('interface', 'mesh0')
+        self.net = ipaddress.ip_network(self.cfg['subnet'])
+        self.exclude = [ipaddress.ip_network(x) for x in self.cfg.get('exclude', [])] + [self.net]
+        # shared state, one record per member:
+        #   eps  {"ip port": time somebody last received authenticated traffic from there}
+        #   info self-reported data, newest wins
+        for n in members:
+            self.state.setdefault(n, {'eps': {}, 'info': {'t': 0}})
+        for n, p in list(self.peers.items()):
+            x = members.get(n)
+            if not x or n == self.me or (x.get('pubkey'), x['ip']) != (p.pub, p.ip):
+                del self.peers[n]
+                self.state[n] = {'eps': {}, 'info': {'t': 0}}
+                if self.created:
+                    run(self.wg, 'set', self.dev, 'peer', p.pub, 'remove', check=False)
+                    log(f'{n}: removed')
+        self.state = {n: x for n, x in self.state.items() if n in members}
+        for n, x in members.items():
+            if n == self.me or not x.get('pubkey'):
+                continue
+            if n in self.peers:
+                self.peers[n].hints = x.get('hints', [])
+                continue
+            p = self.peers[n] = Peer(n, x)
+            seed = read_json(f'{self.dir}/seed.json', {}).get(p.pub)
+            if seed:
+                self.state[n]['info'] = {'t': 1, 'local': seed}
+            for j in self.joins.values():        # we know where the newcomer just called from
+                if j['pub'] == p.pub:
+                    self.state[n]['eps'][f"{j['ep'][0]} {j['ep'][1]}"] = j['t']
+                    self.state[n]['info'] = {'t': 1, 'local': j['local']}
+            if self.created:
+                self.wg_add(p)
+                log(f'{n}: new member {p.ip}')
+        self.by_ip = {p.ip: p for p in self.peers.values()}
+        self.t_resolve = 0
+        if self.created:
+            self.set_forwarding()
+
+    def set_forwarding(self):
+        if self.cfg['members'][self.me].get('relay') and not MAC:
+            run('sysctl', '-qw', f'net.ipv4.conf.{self.dev}.forwarding=1')
+
+    def update_roster(self, data):
+        with edit_roster(self.dir, self.roster.netid) as r:
+            r.merge(self.roster.dump())
+            r.merge(data)
+        if r.hash() != self.roster.hash():
+            self.roster = r
+            if self.boot:
+                self.boot = None
+                os.unlink(f'{self.dir}/boot.json')
+            self.configure()
+
+    def watch_files(self, now):
+        """Changes made by the command line: roster.json and invites.json."""
+        for name in ('roster.json', 'invites.json'):
+            try:
+                t = os.stat(f'{self.dir}/{name}').st_mtime_ns
+            except OSError:
+                continue
+            if self.mtimes.get(name) != t:
+                self.mtimes[name] = t
+                data = read_json(f'{self.dir}/{name}', {})
+                self.update_roster(data) if name == 'roster.json' else self.merge_invites(data)
+        self.inv = {i: x for i, x in self.inv.items() if now < x['expires'] + 120}
+        self.joins = {k: j for k, j in self.joins.items() if j['id'] in self.inv}
+
+    # ---- joining ---------------------------------------------------------
+    def merge_invites(self, other):
+        for i, x in other.items():
+            mine = self.inv.setdefault(i, {'secret': x['secret'], 'expires': float(x['expires']), 'closed': '', 'denied': []})
+            mine['closed'] = max(mine['closed'], str(x.get('closed', '')))
+            mine['denied'] = sorted({*mine['denied'], *x.get('denied', [])})
+
+    def merge_joins(self, other):
+        new = False
+        for k, j in other.items():
+            if j['id'] in self.inv and valid_ep(j['ep']) and WGKEY.fullmatch(j['pub']) and (
+                    k in self.joins or len(self.joins) < 50) and j['t'] > self.joins.get(k, {'t': 0})['t']:
+                new |= k not in self.joins
+                self.joins[k] = j
+        if new:
+            self.save('joins.json', self.joins)
+
+    def on_join(self, s, data, src):
+        inv = self.inv.get(data[3:11].hex())
+        m = inv and join_open(bytes.fromhex(inv['secret']), data)
+        if not m or m.get('k') != 'req' or not WGKEY.fullmatch(m['pub']) or not NAME.fullmatch(m['name']):
+            return
+        now, rec = time.time(), self.roster.by_pub(m['pub'])
+        ans = {'t': m['t'], 'pub': m['pub'], 'from': self.me, 'you': [src[0], src[1]]}
+        if rec:
+            ans.update(k='ok', name=rec['name'], ip=rec['ip'])
+        elif now > inv['expires']:
+            ans['k'] = 'expired'
+        elif inv['closed'] not in ('', m['pub']) or m['pub'] in inv['denied']:
+            ans['k'] = 'no'
+        elif inv['closed']:        # accepted, but the new member list has not arrived here yet
+            ans['k'] = 'wait'
+        else:
+            ans['k'] = 'wait'
+            self.merge_joins({data[3:11].hex() + m['pub']: {
+                'id': data[3:11].hex(), 'pub': m['pub'], 'name': m['name'], 'ssh': str(m.get('ssh', '')),
+                'os': str(m.get('os', ''))[:20], 'local': [str(x) for x in m.get('local', [])][:8],
+                'ep': [src[0].replace('::ffff:', ''), src[1]], 'at': self.me, 't': now}})
+        self.send(s, join_packet(bytes.fromhex(inv['secret']), ans), src)
 
     # ---- interface -------------------------------------------------------
     def create(self):
@@ -128,8 +557,8 @@ class Agent:
         else:
             run('ip', 'addr', 'add', f'{self.ip}/{self.net.prefixlen}', 'dev', self.dev)
             run('ip', 'link', 'set', self.dev, 'mtu', '1380', 'up')
-            if self.cfg['members'][self.me].get('relay'):
-                run('sysctl', '-qw', f'net.ipv4.conf.{self.dev}.forwarding=1')
+            self.set_forwarding()
+        self.created = True
         for p in self.peers.values():
             self.wg_add(p)
 
@@ -198,6 +627,10 @@ class Agent:
         for p in self.peers.values():
             targets.update(p.resolved)
         loc = sorted({s for s in map(source_for, targets) if s and valid_ep((s, 1)) and not self.excluded(s)})
+        if loc != self.sources or now - self.t_ifs > 15:
+            self.sources, self.t_ifs = loc, now
+            self.ifs = [i for i in own_addresses()[0] if not self.excluded(i)]
+        loc = sorted({*loc, *self.ifs})
         if loc != self.locals:
             if self.locals:
                 log('local addresses changed:', *loc)
@@ -226,7 +659,7 @@ class Agent:
         """Own addresses of a peer (as opposed to NAT mappings), LAN first."""
         lan, wan = [], []
         for ip in dict.fromkeys(p.resolved + list(self.state[p.name]['info'].get('local', []))):
-            if not valid_ep((ip, 1)) or self.excluded(ip):
+            if not valid_ep((ip, 1)) or self.excluded(ip) or ip in self.locals:
                 continue
             if ipaddress.ip_address(ip).is_global or not ipaddress.ip_address(ip).is_private:
                 wan.append(ip)
@@ -294,7 +727,10 @@ class Agent:
 
     # ---- messages --------------------------------------------------------
     def gossip(self):
-        msg = json.dumps({'state': self.state, 'token': self.token}).encode()
+        msg = {'state': self.state, 'token': self.token}
+        if self.roster:
+            msg.update(rh=self.roster.hash(), inv=self.inv, joins=self.joins)
+        msg = json.dumps(msg).encode()
         for p in self.peers.values():
             if p.agent and not p.relay:
                 self.send(self.gs, msg, (p.ip, self.port + 2))
@@ -314,8 +750,17 @@ class Agent:
         if not p or p.relay or not data:
             return
         msg = json.loads(data)
+        if self.roster and 'roster' in msg:
+            self.update_roster(msg['roster'])
+            return
         p.token = str(msg['token'])
         self.merge(msg['state'])
+        if self.roster and 'rh' in msg:
+            self.merge_invites(msg['inv'])
+            self.merge_joins(msg['joins'])
+            if msg['rh'] != self.roster.hash() and time.time() - p.sent_roster > 2:
+                p.sent_roster = time.time()
+                self.send(self.gs, json.dumps({'roster': self.roster.dump()}).encode(), src)
 
     def seal(self, key, obj):
         body = json.dumps(obj).encode()
@@ -331,7 +776,9 @@ class Agent:
                     self.send(self.p6 if ':' in ip else self.p4, pkt, (ip, self.port + 1))
 
     def on_probe(self, s):
-        data, src = s.recvfrom(2048)
+        data, src = s.recvfrom(4096)
+        if self.roster and data[:3] == JOIN:
+            return self.on_join(s, data, src)
         if not hmac.compare_digest(hmac.new(self.token.encode(), data[32:], hashlib.sha256).digest(), data[:32]):
             return
         m, now = json.loads(data[32:]), time.time()
@@ -355,10 +802,7 @@ class Agent:
 
     # ---- main loop -------------------------------------------------------
     def save(self, name, obj):
-        tmp = f'{self.dir}/.{name}'
-        with open(tmp, 'w') as f:
-            json.dump(obj, f, indent=1)
-        os.replace(tmp, f'{self.dir}/{name}')
+        write_file(f'{self.dir}/{name}', json.dumps(obj, indent=1), 0o600 if name == 'joins.json' else 0o644)
 
     def loop(self):
         def sock(fam, addr):
@@ -376,12 +820,14 @@ class Agent:
             self.changed, self.t_resolve = time.time(), 0
         signal.signal(signal.SIGUSR1, refresh)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        open(f'{self.dir}/pid', 'w').write(str(os.getpid()))
+        write_file(f'{self.dir}/pid', str(os.getpid()), 0o644)
         t_tick = t_gossip = t_probe = t_save = 0
         while True:
             now = time.time()
             if now >= t_tick:
                 t_tick = now + .5
+                if self.roster:
+                    self.watch_files(now)
                 if now - self.t_resolve > 300:
                     self.t_resolve = now
                     self.resolve()
@@ -400,7 +846,7 @@ class Agent:
                 if now >= t_save:
                     t_save = now + 5
                     self.save('state.json', self.state)
-                    self.save('status.json', {'me': self.me, 'ip': self.ip, 't': now, 'peers': {
+                    self.save('status.json', {'me': self.me, 'ip': self.ip, 't': now, 'local': self.locals, 'peers': {
                         p.name: {'ip': p.ip, 'up': p.up, 'relay': p.relay, 'ep': fmt(p.ep) if p.ep else None,
                                  'seen': p.last_rx, 'info': self.state[p.name]['info'],
                                  'paths': {i: round(x['rtt'], 2) for i, x in p.paths.items()
@@ -422,10 +868,57 @@ def cmd_init(a):
             f.write(run(wg, 'genkey'))
     with open(f'{a.dir}/name', 'w') as f:
         f.write(a.name + '\n')
-    print(run(wg, 'pubkey', stdin=open(key).read()).strip())
+    print(run(wg, 'pubkey', stdin=read_text(key)).strip())
+
+
+def self_cmd():
+    return [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, os.path.abspath(__file__)]
+
+
+def agent_lock(d):
+    """Lock held by the running agent; None if somebody else holds it."""
+    import fcntl
+    f = open(f'{d}/running', 'w')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def agent_running(d):
+    f = agent_lock(d)
+    if f:
+        f.close()
+    return not f
+
+
+def start_agent(d):
+    if agent_running(d):
+        return
+    if os.geteuid():
+        sys.exit('启动需要管理员权限，请运行：sudo ' + shlex.join([*self_cmd(), '--dir', d, 'up', '--background']))
+    t0 = time.time()
+    with open(f'{d}/log', 'a') as out:
+        p = subprocess.Popen([*self_cmd(), '--dir', d, 'up'], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                             start_new_session=True, env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'})
+    while time.time() - t0 < 20:
+        if p.poll() is not None:
+            sys.exit(f'启动失败，日志 {d}/log 的最后几行：\n' + '\n'.join(read_text(f'{d}/log').splitlines()[-5:]))
+        if (read_json(f'{d}/status.json') or {}).get('t', 0) > t0:
+            return
+        time.sleep(.2)
+    sys.exit(f'程序没有按时启动，请看日志 {d}/log')
 
 
 def cmd_up(a):
+    """Run the agent (needs root)."""
+    if a.background:
+        return start_agent(a.dir)
+    lock = agent_lock(a.dir)
+    if not lock:
+        sys.exit('already running')
     ag = Agent(a.dir)
     try:
         ag.create()
@@ -437,8 +930,20 @@ def cmd_up(a):
         ag.destroy()
 
 
+def cmd_down(a):
+    """Stop the agent on this machine."""
+    if agent_running(a.dir):
+        os.kill(int(read_text(f'{a.dir}/pid')), signal.SIGTERM)
+        for _ in range(50):
+            if not agent_running(a.dir):
+                return
+            time.sleep(.1)
+        sys.exit('still running')
+
+
 def cmd_status(a):
-    s = json.load(open(f'{a.dir}/status.json'))
+    """Members and how they are connected."""
+    s = json.loads(read_text(f'{a.dir}/status.json'))
     age = time.time() - s['t']
     print(f"{s['me']} {s['ip']}" + (f'   (agent not running? status is {age:.0f}s old)' if age > 15 else ''))
     for n, p in s['peers'].items():
@@ -448,12 +953,13 @@ def cmd_status(a):
 
 
 def cmd_refresh(a):
-    os.kill(int(open(f'{a.dir}/pid').read()), signal.SIGUSR1)
+    """Look at the network again now, after switching networks."""
+    os.kill(int(read_text(f'{a.dir}/pid')), signal.SIGUSR1)
 
 
 def cmd_export(a):
     """Config for a device running only the official WireGuard app (phone, Windows)."""
-    cfg, wg = json.load(open(f'{a.dir}/network.json')), find_wg()
+    cfg, wg = json.loads(read_text(f'{a.dir}/network.json')), find_wg()
     m = cfg['members'][a.name]
     priv = run(wg, 'genkey').strip()
     out = [f"[Interface]\nPrivateKey = {priv}\nAddress = {m['ip']}/32\nListenPort = {cfg['port']}\nMTU = 1380\n"]
@@ -470,16 +976,430 @@ def cmd_export(a):
     print(f'public key of {a.name} for network.json: {run(wg, "pubkey", stdin=priv).strip()}')
 
 
+# ---- wizard commands -------------------------------------------------------
+def identity(d):
+    """This machine's keys, created on first use: (WireGuard public key, signing public key)"""
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    wg = find_wg()
+    if not shutil.which('ssh-keygen'):
+        sys.exit('找不到 ssh-keygen，请先安装 OpenSSH')
+    if not os.path.exists(f'{d}/private.key'):
+        write_file(f'{d}/private.key', run(wg, 'genkey'))
+    if not os.path.exists(f'{d}/admin.key'):
+        run('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', f'{d}/admin.key')
+    return (run(wg, 'pubkey', stdin=read_text(f'{d}/private.key')).strip(),
+            ' '.join(read_text(f'{d}/admin.key.pub').split()[:2]))
+
+
+def host_name():
+    n = re.sub(r'[^A-Za-z0-9_-]', '-', platform.node().split('.')[0])[:28].strip('-')
+    return n if NAME.fullmatch(n) else 'node'
+
+
+def not_configured(d):
+    if any(os.path.exists(f'{d}/{f}') for f in ('roster.json', 'boot.json', 'network.json')):
+        sys.exit(f'这台机器已经有网络配置（{d}）。')
+
+
+def my_roster(d, admin=True):
+    """(roster, own signing key); exits if this machine may not do that"""
+    r = Roster(data=read_json(f'{d}/roster.json'))
+    if not r.epochs:
+        sys.exit('这台机器还没有加入网络。先运行 create 或 join。')
+    pub = identity(d)[1]
+    if admin and pub not in r.admins.values():
+        sys.exit('只有管理员机器可以做这件事。管理员：' + '、'.join(r.admins))
+    return r, pub
+
+
+def wait_up(d, pub_or_any, seconds):
+    """Name of the member (public key given, or any) once it is connected, else None"""
+    end = time.time() + seconds
+    while time.time() < end:
+        st, r = read_json(f'{d}/status.json') or {}, read_json(f'{d}/roster.json') or {}
+        if time.time() - st.get('t', 0) < 15:
+            for n, p in st.get('peers', {}).items():
+                if p['up'] and (pub_or_any is None or r.get('members', {}).get(n, {}).get('pub') == pub_or_any):
+                    return n, p
+        time.sleep(.3)
+    return None
+
+
+def add_member(d, me, name, pub, ssh, system, **extra):
+    """Sign a record for a new member; returns its record"""
+    with edit_roster(d) as r:
+        base, i = name, 2
+        while name in r.members and not r.members[name].get('removed'):
+            name, i = f'{base[:28]}-{i}', i + 1
+        r.put(f'{d}/admin.key', me, name, pub=pub, ip=r.free_ip(), agent=True, removed=False, hints=[],
+              ssh=ssh if SSHKEY.fullmatch(ssh) else '', relay=system == 'Linux', **extra)
+        return r.members[name]
+
+
+def cmd_create(a):
+    """Found a new network with this machine as first member and admin."""
+    not_configured(a.dir)
+    net = ipaddress.ip_network(a.subnet)
+    for dev, ip, n in interfaces():
+        if ':' not in ip and net.overlaps(ipaddress.ip_network(f'{ip}/{n}', strict=False)):
+            sys.exit(f'网段 {net} 与本机网卡 {dev} ({ip}/{n}) 冲突，请用 --subnet 换一个。')
+    wgpub, pub = identity(a.dir)
+    name = a.name or host_name()
+    if not NAME.fullmatch(name):
+        sys.exit('机器名只能用字母、数字和 . _ -')
+    e = {'n': 0, 'net': {'subnet': str(net), 'port': a.port}, 'admins': {name: pub}, 'by': pub, 'salt': os.urandom(8).hex()}
+    e['sig'] = sign(f'{a.dir}/admin.key', 'epoch', '', e)
+    with edit_roster(a.dir) as r:
+        r.merge({'epochs': [e]})
+    rec = add_member(a.dir, pub, name, wgpub, pub, platform.system())
+    start_agent(a.dir)
+    print(f'网络已建立。本机：{name}，虚拟 IP {rec["ip"]}，是第一台机器，也是管理员。')
+
+
+def reach_addrs(local, port):
+    """Addresses for an invitation: public IPv4, private IPv4, public IPv6"""
+    def rank(ip):
+        x = ipaddress.ip_address(ip)
+        return (x.version == 6) + (x.is_private and x.version == 4) * .5 + (x.is_private and x.version == 6) * 9
+    return [(ip, port, port + 1) for ip in sorted(local, key=rank) if rank(ip) < 9][:5]
+
+
+def make_invite(d, r):
+    st = read_json(f'{d}/status.json')
+    port = r.net['port']
+    members = r.active()
+    entries = [(st['me'], reach_addrs(st['local'], port))]
+    entries += [(n, reach_addrs(p['info'].get('local', []), port)) for n, p in st['peers'].items() if p['up'] and n in members][:2]
+    secret, expires = os.urandom(16), time.time() + INVITE_TTL
+    code = make_code(r.netid, secret, expires, r.net,
+                     [(n, members[n]['ip'], members[n]['pub'], ad) for n, ad in entries if ad])
+    inv = {k: x for k, x in read_json(f'{d}/invites.json', {}).items() if x['expires'] > time.time()}
+    i = invite_id(secret).hex()
+    inv[i] = {'secret': secret.hex(), 'expires': expires, 'closed': '', 'denied': []}
+    write_file(f'{d}/invites.json', json.dumps(inv))
+    return i, code, expires
+
+
+def change_invite(d, i, **kw):
+    """closed: '' open, '-' ended, or the key of the machine that was accepted"""
+    inv = read_json(f'{d}/invites.json', {})
+    if kw.get('closed') == '-' and inv[i]['closed']:
+        return
+    inv[i].update(kw)
+    write_file(f'{d}/invites.json', json.dumps(inv))
+
+
+def read_line(timeout):
+    """A line typed by the user, or None"""
+    if select.select([sys.stdin], [], [], timeout)[0]:
+        line = sys.stdin.readline()
+        if not line:              # stdin closed: just wait
+            time.sleep(timeout)
+            return None
+        return line.strip()
+    return None
+
+
+def cmd_invite(a):
+    """Let another machine join (on an admin's machine)."""
+    r, me = my_roster(a.dir)
+    start_agent(a.dir)
+    if a.ssh:
+        return invite_ssh(a, r, me)
+    i, code, expires = make_invite(a.dir, r)
+    print(f'邀请码（{INVITE_TTL // 60} 分钟内有效，只能用一次，等于临时钥匙，不要发到群里）：\n\n{code}\n')
+    if shutil.which('qrencode') and sys.stdout.isatty():
+        print(run('qrencode', '-t', 'ansiutf8', code))
+    print('在新机器上运行 meshlan join，粘贴上面这段。等待对方……', flush=True)
+    asked, current = set(), None
+    try:
+        while time.time() < expires:
+            joins = [j for j in (read_json(f'{a.dir}/joins.json') or {}).values() if j['id'] == i and j['pub'] not in asked]
+            if not current and joins:
+                current = joins[0]
+                asked.add(current['pub'])
+                print(f"\n{current['name']}（{current['os']}）请求加入，来自 {fmt(current['ep'])}\n"
+                      f"指纹 {fingerprint(current['pub'])}，请核对与对方屏幕上显示的一致。\n同意吗？[y/n] ", end='', flush=True)
+            line = read_line(.5)
+            if not line or not current:
+                continue
+            if line.lower() in ('y', 'yes'):
+                rec = add_member(a.dir, me, current['name'], current['pub'], current['ssh'], current['os'])
+                change_invite(a.dir, i, closed=rec['pub'])
+                print(f"已同意：{rec['name']}，虚拟 IP {rec['ip']}。等待连接……", flush=True)
+                return report_up(a.dir, rec)
+            if line.lower() in ('n', 'no'):
+                change_invite(a.dir, i, denied=[*asked])
+                print('已拒绝。继续等待……', flush=True)
+                current = None
+        print('邀请码已过期。')
+    finally:
+        change_invite(a.dir, i, closed='-')
+
+
+def report_up(d, rec):
+    up = wait_up(d, rec['pub'], 45)
+    if not up:
+        sys.exit(f"{rec['name']} 已是成员，但 45 秒内还没有连上。可以稍后运行 meshlan status 查看。")
+    print(f"✓ {rec['name']} 已连上：{up[1]['ep']}，虚拟 IP {rec['ip']}")
+
+
+def invite_ssh(a, r, me):
+    """Set up another machine over ssh: no code needed, ssh already proves who it is."""
+    # run ssh as the person who called sudo: root has other keys and another ssh config
+    user = os.environ.get('SUDO_USER')
+    ssh = (['sudo', '-u', user, '-H', '--'] if user and not os.geteuid() else []) + ['ssh', '-o', 'ConnectTimeout=15']
+
+    def remote(script, stdin=None):
+        p = subprocess.run([*ssh, a.ssh, script], input=stdin, capture_output=True)
+        if p.returncode:
+            sys.exit(f'{a.ssh}: {p.stderr.decode().strip()[-500:]}')
+        return p.stdout.decode()
+    print(f'检查 {a.ssh} ……', flush=True)
+    info = dict(x.split('=', 1) for x in remote(r"""
+        echo "sys=$(uname -sm)"
+        for p in /usr/bin/python3 python3; do
+          "$p" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null && { echo "py=$(command -v $p)"; break; }; done
+        for t in wg ssh-keygen wireguard-go; do echo "$t=$(command -v $t || ls /opt/homebrew/bin/$t /usr/local/bin/$t 2>/dev/null | head -1)"; done
+        sudo -n true 2>/dev/null && echo nopass=1
+        echo "tmp=$(mktemp -d)" """).splitlines() if re.match(r'(sys|py|wg|ssh-keygen|wireguard-go|nopass|tmp)=', x))
+    tmp, q, here = info['tmp'], shlex.quote, ' '.join(os.uname()[i] for i in (0, 4))
+    try:
+        mac = info['sys'].startswith('Darwin')
+        wg = find_wg()
+        copy_wg = not info['wg'] and info['sys'] == here
+        if not info['wg'] and not copy_wg or mac and not info['wireguard-go']:
+            sys.exit(f'{a.ssh} 缺少 WireGuard 工具，请先安装：' + ('brew install wireguard-go wireguard-tools' if mac else 'wireguard-tools'))
+        frozen = getattr(sys, 'frozen', False)
+        if frozen and info['sys'] != here or not frozen and not info.get('py'):
+            sys.exit(f"{a.ssh} 是 {info['sys']}，不能直接复制本机的程序。请在那台机器上装好 meshlan，用邀请码加入。")
+        if not info.get('nopass') and not sys.stdin.isatty():
+            sys.exit(f'{a.ssh} 上的 sudo 需要密码，请在终端里运行这条命令。')
+        app = f'{a.remote_app}/meshlan'
+        with open(self_cmd()[-1], 'rb') as f:
+            remote(f'cat > {tmp}/meshlan', f.read())
+        if copy_wg:
+            with open(wg, 'rb') as f:
+                remote(f'cat > {tmp}/wg', f.read())
+        call = f"{'' if frozen else info['py'] + ' '}{q(app)} --dir {q(a.remote_dir)}"
+        path = 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; export PATH'
+
+        def as_root(script):
+            remote(f'cat > {tmp}/run.sh', f'set -e\n{path}\n{script}\n'.encode())
+            if subprocess.run([*ssh, *(['-t'] if sys.stdin.isatty() else []), a.ssh, f'sudo sh {tmp}/run.sh']).returncode:
+                sys.exit(f'{a.ssh}: 安装没有完成')
+        print(f'在 {a.ssh} 上安装到 {a.remote_app} ……', flush=True)
+        as_root(f'mkdir -p {q(a.remote_app)}/bin\ninstall -m 755 {tmp}/meshlan {q(app)}\n'
+                + (f'install -m 755 {tmp}/wg {q(a.remote_app)}/bin/wg\n' if copy_wg else '')
+                + f'{call} hello > {tmp}/hello.json')
+        new = json.loads(remote(f'cat {tmp}/hello.json'))
+        name = a.name or new['name']
+        if not NAME.fullmatch(name):
+            sys.exit('机器名只能用字母、数字和 . _ -')
+        write_file(f'{a.dir}/seed.json', json.dumps({**(read_json(f'{a.dir}/seed.json') or {}), new['pub']: new['local']}))
+        rec = add_member(a.dir, me, name, new['pub'], new['ssh'], new['os'])
+        st = read_json(f'{a.dir}/status.json')
+        state = read_json(f'{a.dir}/state.json') or {}
+        state[st['me']] = {'eps': {}, 'info': {'t': 1, 'local': st['local']}}
+        remote(f'cat > {tmp}/adopt.json', json.dumps({'roster': read_json(f'{a.dir}/roster.json'), 'state': state}).encode())
+        as_root(f'{call} adopt {tmp}/adopt.json')
+    finally:
+        remote(f'rm -rf {q(tmp)}')
+    print(f"已加入：{rec['name']}，虚拟 IP {rec['ip']}。等待连接……", flush=True)
+    report_up(a.dir, rec)
+
+
+def cmd_hello(a):
+    """(used by invite --ssh) Print this machine's public keys and addresses."""
+    not_configured(a.dir)
+    pub, ssh = identity(a.dir)
+    print(json.dumps({'name': host_name(), 'pub': pub, 'ssh': ssh, 'os': platform.system(), 'local': own_addresses()[0]}))
+
+
+def cmd_adopt(a):
+    """(used by invite --ssh) Take over the member list and start."""
+    not_configured(a.dir)
+    data = read_json(a.file)
+    with edit_roster(a.dir) as r:
+        r.merge(data['roster'])
+        if not r.by_pub(identity(a.dir)[0]):
+            sys.exit('this machine is not in the member list')
+    write_file(f'{a.dir}/state.json', json.dumps(data['state']))
+    start_agent(a.dir)
+
+
+def cmd_join(a):
+    """Join a network with an invitation code."""
+    not_configured(a.dir)
+    c = read_code(a.code or input('粘贴邀请码：\n'))
+    if time.time() > c['expires']:
+        sys.exit('邀请码已过期，请让对方重新生成。')
+    if os.geteuid():
+        sys.exit('加入网络需要管理员权限，请用 sudo 运行。')
+    pub, ssh = identity(a.dir)
+    name, port = a.name or host_name(), c['net']['port']
+    if not NAME.fullmatch(name):
+        sys.exit('机器名只能用字母、数字和 . _ -')
+    # speak from the WireGuard port, so that the others learn the address WireGuard will have
+    socks = {}
+    for fam, v in ((socket.AF_INET, 4), (socket.AF_INET6, 6)):
+        s = socks[v] = socket.socket(fam, socket.SOCK_DGRAM)
+        if v == 6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind(('', port))
+    print(f'本机：{name}\n指纹 {fingerprint(pub)}（对方会看到同样的指纹）\n正在联系网络……', flush=True)
+    req = {'k': 'req', 'name': name, 'pub': pub, 'ssh': ssh, 'os': platform.system(), 'local': own_addresses()[0]}
+    t0, nxt, told, ans = time.time(), 0, False, {}
+    while ans.get('k') != 'ok':
+        now = time.time()
+        if now > c['expires']:
+            sys.exit('邀请码已过期，没有加入。')
+        if now >= nxt:
+            nxt = now + 1
+            pkt = join_packet(c['secret'], {**req, 't': now})
+            for e in c['entries']:
+                for ip, _, jport in e['addrs']:
+                    Agent.send(socks[6 if ':' in ip else 4], pkt, (ip, jport))
+            if not ans and now - t0 > 10 and not told:
+                told = True
+                print('还没有收到回应。请确认对方仍停在邀请界面，或者换一台能直接连到的机器发邀请。', flush=True)
+        for s in select.select(list(socks.values()), [], [], .3)[0]:
+            try:
+                data, src = s.recvfrom(4096)
+                m = join_open(c['secret'], data)
+            except (OSError, ValueError):
+                continue
+            if not m or m.get('pub') != pub or m.get('k') not in ('ok', 'wait', 'no', 'expired') or now - m['t'] > 30:
+                continue
+            if m['k'] == 'no':
+                sys.exit('对方拒绝了请求，或者邀请码已经用过。')
+            if m['k'] == 'expired':
+                sys.exit('邀请码已过期，请让对方重新生成。')
+            if not ans:
+                print('已联系上，等待对方同意……', flush=True)
+            ans, ans_src = m, src
+    for s in socks.values():
+        s.close()
+    # known so far: the entries of the code. The signed member list follows inside the tunnel
+    # and has to match the network id of the code.
+    state = {e['name']: {'eps': {f'{ip} {w}': 1 for ip, w, _ in e['addrs'] if ipaddress.ip_address(ip).is_global},
+                         'info': {'t': 1, 'local': [x[0] for x in e['addrs']]}} for e in c['entries']}
+    for e in c['entries']:
+        for ip, w, _ in e['addrs']:
+            if ip == ans_src[0]:
+                state[e['name']]['eps'][f'{ip} {w}'] = time.time()
+    write_file(f'{a.dir}/state.json', json.dumps(state))
+    write_file(f'{a.dir}/boot.json', json.dumps({'netid': c['netid'], 'net': c['net'], 'entries': c['entries'],
+                                                 'name': ans['name'], 'ip': ans['ip']}))
+    print(f"对方已同意。本机：{ans['name']}，虚拟 IP {ans['ip']}。正在建立隧道……", flush=True)
+    start_agent(a.dir)
+    up = wait_up(a.dir, None, 45)
+    if not up:
+        sys.exit('隧道 45 秒内没有连通。程序会继续在后台尝试，可用 meshlan status 查看。')
+    print(f'✓ 已连上 {up[0]}：{up[1]["ep"]}')
+
+
+def cmd_members(a):
+    """List the members of the network."""
+    r, _ = my_roster(a.dir, admin=False)
+    print('网络', r.netid)
+    for n, m in r.active().items():
+        role = '管理员' if m.get('ssh') in r.admins.values() else ''
+        print(f"  {n:20}{m['ip']:16}{fingerprint(m['pub'])}  {role}")
+
+
+def cmd_remove(a):
+    """Remove a member from the network (on an admin's machine)."""
+    r, me = my_roster(a.dir)
+    if a.name not in r.active():
+        sys.exit(f'没有这个成员：{a.name}')
+    if r.members[a.name].get('ssh') == me:
+        sys.exit('不能移除本机。请在另一台管理员机器上操作。')
+    with edit_roster(a.dir) as r:
+        if a.name in r.admins:
+            r.set_admins(f'{a.dir}/admin.key', me, {n: k for n, k in r.admins.items() if n != a.name})
+        r.put(f'{a.dir}/admin.key', me, a.name, removed=True)
+    print(f'已移除 {a.name}。在线的机器几秒内生效；离线的机器要等下次连上才会知道。')
+
+
+def cmd_admin(a):
+    """Give a member the right to invite and remove, or take it away."""
+    r, me = my_roster(a.dir)
+    m = r.active().get(a.name)
+    admins = dict(r.admins)
+    if a.action == 'add':
+        if not m or not SSHKEY.fullmatch(m.get('ssh', '')):
+            sys.exit(f'{a.name} 不是成员，或者不能当管理员')
+        admins[a.name] = m['ssh']
+    elif admins.pop(a.name, None) == me or not admins:
+        sys.exit('不能取消本机的管理员身份。请在另一台管理员机器上操作。')
+    if admins != r.admins:
+        with edit_roster(a.dir) as r:
+            r.set_admins(f'{a.dir}/admin.key', me, admins)
+    print('管理员：' + '、'.join(admins))
+
+
+def cmd_wizard(a):
+    """Ask what to do."""
+    if os.geteuid():
+        sys.exit('向导需要管理员权限，请用 sudo 运行。')
+    if any(os.path.exists(f'{a.dir}/{f}') for f in ('roster.json', 'boot.json')):
+        start_agent(a.dir)
+        cmd_status(a)
+        print('\n1) 邀请新机器（显示邀请码）\n2) 通过 SSH 直接安装到另一台机器\n3) 退出')
+        k = input('请选择：').strip()
+        if k == '1':
+            a.ssh = None
+            cmd_invite(a)
+        elif k == '2':
+            a.ssh = input('SSH 主机名：').strip()
+            cmd_invite(a)
+        return
+    print('欢迎使用 meshlan。\n\n1) 新建网络（这是第一台机器）\n2) 加入已有网络（我有邀请码）')
+    k = input('请选择：').strip()
+    if k in ('1', '2'):
+        a.name = input(f'这台机器的名字 [{host_name()}]：').strip() or None
+    if k == '1':
+        cmd_create(a)
+        a.ssh = a.name = None
+        if input('现在邀请第二台机器吗？[Y/n] ').strip().lower() not in ('n', 'no'):
+            cmd_invite(a)
+    elif k == '2':
+        a.code = None
+        cmd_join(a)
+
+
+COMMANDS = {'create': cmd_create, 'invite': cmd_invite, 'join': cmd_join, 'members': cmd_members,
+            'remove': cmd_remove, 'admin': cmd_admin, 'up': cmd_up, 'down': cmd_down, 'status': cmd_status,
+            'refresh': cmd_refresh, 'init': cmd_init, 'export': cmd_export, 'hello': cmd_hello, 'adopt': cmd_adopt}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--dir', default='/etc/meshlan', help='network.json, name, private.key, state')
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    for c, f in (('init', cmd_init), ('up', cmd_up), ('status', cmd_status),
-                 ('refresh', cmd_refresh), ('export', cmd_export)):
-        sp = sub.add_parser(c, help=f.__doc__)
-        sp.set_defaults(f=f)
-        if c in ('init', 'export'):
-            sp.add_argument('name')
+    sub = ap.add_subparsers(dest='cmd', metavar='command', help='without a command: interactive wizard')
+    defaults = {'name': None, 'ssh': None, 'code': None, 'subnet': '10.213.77.0/24', 'port': 47800,
+                'remote_app': '/opt/meshlan', 'remote_dir': '/etc/meshlan'}
+    ap.set_defaults(f=cmd_wizard, **defaults)
+    sp = {}
+    for c, f in COMMANDS.items():
+        sp[c] = sub.add_parser(c, help=f.__doc__, description=f.__doc__)
+        sp[c].set_defaults(f=f)
+    for c in ('create', 'invite', 'join'):
+        sp[c].add_argument('--name', help='name of the new member')
+    sp['create'].add_argument('--subnet', default=defaults['subnet'])
+    sp['create'].add_argument('--port', type=int, default=defaults['port'], help='UDP port, also uses port+1')
+    sp['invite'].add_argument('--ssh', metavar='HOST', help='install on this host over ssh and add it, no code needed')
+    sp['invite'].add_argument('--remote-app', default=defaults['remote_app'], help='(with --ssh) program folder there')
+    sp['invite'].add_argument('--remote-dir', default=defaults['remote_dir'], help='(with --ssh) config folder there')
+    sp['join'].add_argument('code', nargs='?', help='asked for if missing')
+    sp['remove'].add_argument('name')
+    sp['admin'].add_argument('action', choices=('add', 'remove'))
+    sp['admin'].add_argument('name')
+    sp['up'].add_argument('--background', action='store_true')
+    sp['adopt'].add_argument('file')
+    for c in ('init', 'export'):
+        sp[c].add_argument('name')
     a = ap.parse_args()
     a.f(a)
 
