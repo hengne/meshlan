@@ -6,3 +6,5 @@ state.json
 status.json
 *.conf
 network.json
+build/
+dist/

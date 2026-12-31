@@ -1,0 +1,25 @@
+# Built by packaging/build-release.sh with https://github.com/a-scie/lift
+[lift]
+name = "meshlan-config"
+description = "meshlan config tool (limited: no agent on Windows)"
+platforms = ["windows-x86_64"]
+
+[lift.scie_jump]
+version = "1.13.1"
+
+[[lift.interpreters]]
+id = "cpython"
+provider = "PythonBuildStandalone"
+release = "20261215"
+version = "3.12.16"
+flavor = "install_only_stripped"
+
+[[lift.files]]
+name = "meshlan.py"
+
+[[lift.files]]
+name = "windows_main.py"
+
+[[lift.commands]]
+exe = "#{cpython:python}"
+args = ["-I", "{windows_main.py}", "{meshlan.py}"]

@@ -1,0 +1,22 @@
+# Built by packaging/build-release.sh with https://github.com/a-scie/lift
+[lift]
+name = "meshlan"
+description = "meshlan prototype agent"
+platforms = ["macos-aarch64", "macos-x86_64"]
+
+[lift.scie_jump]
+version = "1.13.1"
+
+[[lift.interpreters]]
+id = "cpython"
+provider = "PythonBuildStandalone"
+release = "20261215"
+version = "3.12.16"
+flavor = "install_only_stripped"
+
+[[lift.files]]
+name = "meshlan.py"
+
+[[lift.commands]]
+exe = "#{cpython:python}"
+args = ["-I", "{meshlan.py}"]
