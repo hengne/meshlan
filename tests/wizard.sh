@@ -37,6 +37,7 @@ case $S in
    say "PASS second admin adds srv2; everybody is connected"
    L=$(ipof laptop); m home remove laptop > /dev/null || die remove; same "home srv1 srv2" || die "lists differ after removal"; sleep 1
    for h in home srv1 srv2; do ns $h ping -qc1 -W1 $L >/dev/null 2>&1 && die "$h still reaches the removed laptop"; done; say "PASS removed laptop is cut off everywhere"
+   m laptop leave --yes > /dev/null || die leave; join home laptop; pings 40 "laptop>srv1 srv2>laptop" || die "rejoin"; say "PASS laptop leaves and joins again"
    for h in home srv1 srv2; do m $h down || die "down $h"; done; for h in home srv1 srv2; do m $h up --background || die "restart $h"; done
    pings 40 "srv1>srv2 srv2>home home>srv1" || die "after restart"; say "PASS all restart from their saved state";;
  misuse) m home create --name home > /mnt/home.out 2>&1 || die create; invite home

@@ -702,6 +702,7 @@ class Agent:
         up = now - p.last_rx < limit and not moved
         if up != p.up:
             p.up = up
+            self.t_save = 0       # tell the command line right away
             log(f'{p.name}: ' + (f'UP via {fmt(p.ep)}' if up else 'down'))
         # somebody else heard this peer more recently than we did, at another address: go there
         eps = self.state[p.name]['eps']
@@ -821,7 +822,7 @@ class Agent:
         signal.signal(signal.SIGUSR1, refresh)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         write_file(f'{self.dir}/pid', str(os.getpid()), 0o644)
-        t_tick = t_gossip = t_probe = t_save = 0
+        t_tick = t_gossip = t_probe = self.t_save = 0
         while True:
             now = time.time()
             if now >= t_tick:
@@ -843,8 +844,8 @@ class Agent:
                 if now >= t_probe:
                     t_probe = now + PROBE
                     self.probe(now)
-                if now >= t_save:
-                    t_save = now + 5
+                if now >= self.t_save:
+                    self.t_save = now + 5
                     self.save('state.json', self.state)
                     self.save('status.json', {'me': self.me, 'ip': self.ip, 't': now, 'local': self.locals, 'peers': {
                         p.name: {'ip': p.ip, 'up': p.up, 'relay': p.relay, 'ep': fmt(p.ep) if p.ep else None,
@@ -1031,7 +1032,8 @@ def add_member(d, me, name, pub, ssh, system, **extra):
         base, i = name, 2
         while name in r.members and not r.members[name].get('removed'):
             name, i = f'{base[:28]}-{i}', i + 1
-        r.put(f'{d}/admin.key', me, name, pub=pub, ip=r.free_ip(), agent=True, removed=False, hints=[],
+        ip = r.members[name]['ip'] if name in r.members else r.free_ip()     # back again: same address
+        r.put(f'{d}/admin.key', me, name, pub=pub, ip=ip, agent=True, removed=False, hints=[],
               ssh=ssh if SSHKEY.fullmatch(ssh) else '', relay=system == 'Linux', **extra)
         return r.members[name]
 
@@ -1322,6 +1324,20 @@ def cmd_remove(a):
     print(f'已移除 {a.name}。在线的机器几秒内生效；离线的机器要等下次连上才会知道。')
 
 
+def cmd_leave(a):
+    """Forget the network on this machine, so that it can join again or found another one."""
+    r, me = my_roster(a.dir, admin=False)
+    if list(r.admins.values()) == [me] and len(r.active()) > 1:
+        print('注意：本机是唯一的管理员。离开后，没有人能再邀请或移除成员。')
+    if not a.yes and input('确定让本机离开网络吗？[y/N] ').strip().lower() not in ('y', 'yes'):
+        return
+    cmd_down(a)
+    for f in ('roster.json', 'boot.json', 'state.json', 'status.json', 'invites.json', 'joins.json', 'seed.json'):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f'{a.dir}/{f}')
+    print('本机已离开。请让管理员运行 meshlan remove 把它从名单里删掉。')
+
+
 def cmd_admin(a):
     """Give a member the right to invite and remove, or take it away."""
     r, me = my_roster(a.dir)
@@ -1370,7 +1386,7 @@ def cmd_wizard(a):
 
 
 COMMANDS = {'create': cmd_create, 'invite': cmd_invite, 'join': cmd_join, 'members': cmd_members,
-            'remove': cmd_remove, 'admin': cmd_admin, 'up': cmd_up, 'down': cmd_down, 'status': cmd_status,
+            'remove': cmd_remove, 'leave': cmd_leave, 'admin': cmd_admin, 'up': cmd_up, 'down': cmd_down, 'status': cmd_status,
             'refresh': cmd_refresh, 'init': cmd_init, 'export': cmd_export, 'hello': cmd_hello, 'adopt': cmd_adopt}
 
 
@@ -1394,6 +1410,7 @@ def main():
     sp['invite'].add_argument('--remote-dir', default=defaults['remote_dir'], help='(with --ssh) config folder there')
     sp['join'].add_argument('code', nargs='?', help='asked for if missing')
     sp['remove'].add_argument('name')
+    sp['leave'].add_argument('--yes', action='store_true', help='do not ask')
     sp['admin'].add_argument('action', choices=('add', 'remove'))
     sp['admin'].add_argument('name')
     sp['up'].add_argument('--background', action='store_true')
