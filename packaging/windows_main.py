@@ -21,7 +21,10 @@ def unavailable(a):
              'Use "export <name>" and import the .conf into the official WireGuard app.')
 
 
-meshlan.cmd_up = meshlan.cmd_status = meshlan.cmd_refresh = unavailable
+for name in meshlan.COMMANDS:
+    if name not in ('init', 'export'):
+        meshlan.COMMANDS[name] = unavailable
+meshlan.cmd_wizard = lambda a: sys.exit(NOTE)
 meshlan.__doc__ = NOTE.replace('\n', ' ')
 sys.argv[0] = 'meshlan-config'
 os.environ['PATH'] += os.pathsep + os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'WireGuard')

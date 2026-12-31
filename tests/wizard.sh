@@ -1,10 +1,10 @@
 #!/bin/bash
 # Joining with the wizard commands in the simulated network, rootless.
 #   ./tests/wizard.sh             all scenarios in parallel
-#   ./tests/wizard.sh <scenario>  code | misuse | nat-fw | fw-fw | nat-nat | sym (last four: nobody is reachable from outside)
+#   ./tests/wizard.sh <scenario>  code | misuse | nat-fw | fw-fw | nat-nat | sym (these four: nobody is reachable from outside) | device
 cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
 if [ -z "$1" ]; then
-  T=$(mktemp -d); for s in ${SCENARIOS:-code misuse nat-fw fw-fw nat-nat sym}; do "$0" $s > $T/$s 2>&1 & done; wait
+  T=$(mktemp -d); for s in ${SCENARIOS:-code misuse nat-fw fw-fw nat-nat sym device}; do "$0" $s > $T/$s 2>&1 & done; wait
   cat $T/*; ! grep -q FAIL $T/*; r=$?; rm -rf $T; exit $r
 fi
 [ -n "$SIM" ] || SIM=1 exec unshare -Urnm --propagation private --pid --fork --mount-proc --kill-child "$0" "$1"
@@ -67,5 +67,14 @@ case $S in
    invite srv1; m laptop join --name laptop "$CODE" > /mnt/laptop.out 2>&1 7>&- & await 25 /mnt/laptop.out '^回执码' || die "no code"; await 3 /mnt/laptop.out 对称 || die "no warning"
    say "PASS symmetric NAT is recognised and explained"; kill $INV
    m home create --name home > /dev/null || die; pkill -9 -f 'mnt/laptop join' || die "pkill"; for _ in $(seq 20); do pgrep -f 'mnt/laptop join' >/dev/null || break; sleep .1; done; join home laptop; pings 20 "home>laptop laptop>home" || die; grep -q '可当入口.*home' /mnt/home.out || die "home not recognised as entry"; say "PASS with an entry machine it joins; home is recognised as entry";;
+ device) m home create --name home >/dev/null || die create; join home srv1; join home laptop; pings 40 "srv1>laptop" || die mesh
+   m home device phone --out /mnt/phone.conf > /mnt/x.out || die device; grep -q '没有验证过' /mnt/x.out && die "home not used as verified entry"
+   grep -q 'Endpoint = 20.2.0.10:47800' /mnt/phone.conf || die endpoint; IP=$(sed -n 's/^Address = \(.*\)\/32/\1/p' /mnt/phone.conf)
+   ip -n phone link add wg0 type wireguard; ns phone wg setconf wg0 <(echo "[Interface]"; echo ListenPort=47800; grep -vE '^(Address|MTU|\[Interface)' /mnt/phone.conf); ip -n phone addr add $IP/24 dev wg0; ip -n phone link set wg0 up
+   allp() { for _ in $(seq $1); do local bad=; for h in home srv1 laptop; do ns phone ping -qc1 -W1 $(ipof $h) >/dev/null 2>&1 || bad+=" phone>$h"; ns $h ping -qc1 -W1 $IP >/dev/null 2>&1 || bad+=" $h>phone"; done; [ -z "$bad" ] && return; sleep .5; done; echo "no ping$bad"; return 1; }
+   allp 30 || die "phone"; say "PASS phone with the official config reaches everybody through home, and they reach it"
+   t0=$SECONDS; ns home wg show mesh0 endpoints | grep -q 20.3.0.10:51200 || die "old address"; move phone 1 2 2; allp 40 || die "phone moved"; ns home wg show mesh0 endpoints | grep -q 20.4.0.10:52200 || die "address did not change"; say "PASS phone changes network ($((SECONDS-t0)) s)"
+   join home srv2; allp 10 || die; ns phone ping -qc1 -W1 $(ipof srv2) >/dev/null || die srv2; say "PASS phone reaches a machine added later, without a new config"
+   m srv1 status | grep -q 'phone.*home' || die status; m home remove phone >/dev/null; sleep 5; ns phone ping -qc1 -W1 $(ipof home) >/dev/null && die "removed phone still connected"; say "PASS lost phone is cut off";;
 esac
 grep -l Traceback /mnt/*/log /mnt/*.out && die "traceback"; grep -h 'bad packet' /mnt/*/log && die "bad packets"; say "done in ${SECONDS}s"
